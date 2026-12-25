@@ -1,0 +1,14 @@
+[Unit]
+Description=VSL bridge
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+# Change this to the address of the PC that runs Steam
+ExecStart=/usr/bin/python3 -u /usr/local/bin/vitalink.py --tailnet --pc 192.168.1.50
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

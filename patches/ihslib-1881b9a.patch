@@ -1,0 +1,2274 @@
+diff -ruN a/include/ihslib/client.h b/include/ihslib/client.h
+--- a/include/ihslib/client.h
++++ b/include/ihslib/client.h
+@@ -97,6 +97,10 @@
+ typedef struct IHS_ClientAuthorizationCallbacks {
+     void (*progress)(IHS_Client *client, const IHS_HostInfo *host, void *context);
+ 
++    /**
++     * The host accepted the PIN. The client's secret key is now the one negotiated with this
++     * host, see IHS_ClientGetSecretKey.
++     */
+     void (*success)(IHS_Client *client, const IHS_HostInfo *host, uint64_t steamId, void *context);
+ 
+     void (*failed)(IHS_Client *client, const IHS_HostInfo *host, IHS_AuthorizationResult result, void *context);
+@@ -116,6 +120,22 @@
+ 
+ void IHS_ClientSetLogFunction(IHS_Client *client, IHS_LogFunction *logFunction);
+ 
++/**
++ * Get the current 32 byte secret key.
++ *
++ * Steam pairs devices with a key exchange, so the secret key is specific to each host. After a
++ * successful authorization the client switches to the key negotiated with that host: store it,
++ * and set it again (here or with IHS_ClientConfig.secretKey) before requesting streaming from
++ * the same host.
++ */
++void IHS_ClientGetSecretKey(IHS_Client *client, uint8_t *secretKey);
++
++/**
++ * Switch to another 32 byte secret key, e.g. the one stored for the host you're about to stream
++ * from.
++ */
++void IHS_ClientSetSecretKey(IHS_Client *client, const uint8_t *secretKey);
++
+ void IHS_ClientStop(IHS_Client *client);
+ 
+ void IHS_ClientThreadedJoin(IHS_Client *client);
+diff -ruN a/include/ihslib/hid.h b/include/ihslib/hid.h
+--- a/include/ihslib/hid.h
++++ b/include/ihslib/hid.h
+@@ -185,6 +185,26 @@
+ 
+ bool IHS_SessionHIDNotifyDeviceChange(IHS_Session *session);
+ 
++/**
++ * How many messages the host has not confirmed yet. When there are many, the connection is slow, and it is
++ * better to hold back input that will be out of date soon, such as the movement of a stick.
++ */
++uint32_t IHS_SessionUnconfirmedMessages(IHS_Session *session);
++
++/** What has arrived from the host since the session began, in packets */
++typedef struct IHS_SessionPacketCounts {
++    /* Picture and sound */
++    uint32_t data;
++    /* Control messages, and how many of those were sent again */
++    uint32_t messages, repeats;
++    uint32_t confirmations;
++    uint32_t other;
++    /* In milliseconds, 0 if not known yet */
++    uint32_t roundTrip;
++} IHS_SessionPacketCounts;
++
++void IHS_SessionGetPacketCounts(IHS_Session *session, IHS_SessionPacketCounts *counts);
++
+ bool IHS_SessionHIDSendReport(IHS_Session *session);
+ 
+ void IHS_SessionHIDAddProvider(IHS_Session *session, IHS_HIDProvider *provider);
+diff -ruN a/include/ihslib/session.h b/include/ihslib/session.h
+--- a/include/ihslib/session.h
++++ b/include/ihslib/session.h
+@@ -43,6 +43,11 @@
+ typedef struct IHS_SessionConfig {
+     bool enableAudio;
+     bool enableHevc;
++    /* Stream limits advertised to the host. 0 keeps the library default. */
++    int32_t maxWidth;
++    int32_t maxHeight;
++    uint32_t maxFramerate;
++    int32_t maxBitrateKbps;
+ } IHS_SessionConfig;
+ 
+ typedef struct IHS_StreamSessionCallbacks {
+diff -ruN a/samples/authorize.c b/samples/authorize.c
+--- a/samples/authorize.c
++++ b/samples/authorize.c
+@@ -23,6 +23,7 @@
+  *
+  */
+ 
++#include <inttypes.h>
+ #include <stdio.h>
+ #include "common.h"
+ #include "ihslib/client.h"
+@@ -71,7 +72,15 @@
+ }
+ 
+ void OnAuthorizationSuccess(IHS_Client *client, const IHS_HostInfo *info, uint64_t steamId, void *context) {
+-    printf("OnStreamingSuccess(steamId=%llu)\n", steamId);
++    printf("OnAuthorizationSuccess(steamId=%" PRIu64 ")\n", steamId);
++    // The secret key is now the one negotiated with this host, it's needed to stream from it.
++    uint8_t key[32];
++    IHS_ClientGetSecretKey(client, key);
++    printf("Secret key for host %s: ", info->hostname);
++    for (size_t i = 0; i < sizeof(key); i++) {
++        printf("%02x", key[i]);
++    }
++    printf("\n");
+     IHS_ClientStop(client);
+ 
+ }
+diff -ruN a/src/base.c b/src/base.c
+--- a/src/base.c
++++ b/src/base.c
+@@ -36,6 +36,8 @@
+ 
+ static void BaseWorker(IHS_Base *base);
+ 
++static void BaseUpdateSecretKey(IHS_Base *base, const uint8_t *secretKey);
++
+ static bool initialized;
+ 
+ void IHS_Init() {
+@@ -57,10 +59,31 @@
+     base->callbacks.received = recvCb;
+ 
+     base->deviceId = config->deviceId;
+-    memcpy(base->secretKey, config->secretKey, 32);
+-    strncpy(base->deviceName, config->deviceName ? config->deviceName : "IHSLib", sizeof(base->deviceName) - 1);
++    strncpy(base->deviceName, config->deviceName ? config->deviceName : "IHSLib",
++            sizeof(base->deviceName) - 1);
+     base->deviceName[sizeof(base->deviceName) - 1] = '\0';
++    BaseUpdateSecretKey(base, config->secretKey);
++}
++
++void IHS_BaseSetSecretKey(IHS_Base *base, const uint8_t *secretKey) {
++    assert(base != NULL);
++    IHS_BaseLock(base);
++    BaseUpdateSecretKey(base, secretKey);
++    IHS_BaseUnlock(base);
++}
++
++void IHS_BaseGetSecretKey(IHS_Base *base, uint8_t *secretKey) {
++    assert(base != NULL);
++    IHS_BaseLock(base);
++    memcpy(secretKey, base->secretKey, sizeof(base->secretKey));
++    IHS_BaseUnlock(base);
++}
+ 
++/**
++ * The device token, SymmetricEncrypt(u64le device ID), is derived from the secret key.
++ */
++static void BaseUpdateSecretKey(IHS_Base *base, const uint8_t *secretKey) {
++    memcpy(base->secretKey, secretKey, sizeof(base->secretKey));
+     uint8_t in[8];
+     size_t deviceTokenLen = sizeof(base->deviceToken);
+     IHS_WriteUInt64LE(in, base->deviceId);
+diff -ruN a/src/base.h b/src/base.h
+--- a/src/base.h
++++ b/src/base.h
+@@ -78,6 +78,13 @@
+ 
+ void IHS_BaseSetLogFunction(IHS_Base *base, IHS_LogFunction *logFunction);
+ 
++/**
++ * Replace the 32 byte secret key, and the device token derived from it.
++ */
++void IHS_BaseSetSecretKey(IHS_Base *base, const uint8_t *secretKey);
++
++void IHS_BaseGetSecretKey(IHS_Base *base, uint8_t *secretKey);
++
+ void IHS_BaseSetRunCallbacks(IHS_Base *base, const IHS_BaseRunCallbacks *callbacks, void *context);
+ 
+ void IHS_BaseLog(IHS_Base *base, IHS_LogLevel level, const char *tag,
+diff -ruN a/src/client/CMakeLists.txt b/src/client/CMakeLists.txt
+--- a/src/client/CMakeLists.txt
++++ b/src/client/CMakeLists.txt
+@@ -2,4 +2,5 @@
+         client.c
+         discovery.c
+         authorization.c
++        authorization_kx.c
+         streaming.c)
+\ No newline at end of file
+diff -ruN a/src/client/authorization.c b/src/client/authorization.c
+--- a/src/client/authorization.c
++++ b/src/client/authorization.c
+@@ -26,6 +26,7 @@
+ #include "client_pri.h"
+ #include "pubkeys.h"
+ #include "crypto.h"
++#include "authorization_kx.h"
+ 
+ #include <string.h>
+ #include <stdlib.h>
+@@ -35,6 +36,8 @@
+     IHS_HostInfo host;
+     char deviceName[64];
+     char pin[16];
++    uint32_t requestId;
++    IHS_AuthorizationKeyExchange keyExchange;
+ } IHS_AuthorizationState;
+ 
+ static uint64_t AuthorizationRequestTimer(int runCount, void *data);
+@@ -44,19 +47,32 @@
+ static void AuthorizationConfigureTicket(IHS_Client *client, IHS_AuthorizationState *state,
+                                          CMsgRemoteDeviceAuthorizationRequest__CKeyEscrowTicket *ticket);
+ 
++static void AuthorizationKeyExchange(IHS_Client *client, IHS_AuthorizationState *state,
++                                     const CMsgRemoteDeviceAuthorizationResponse *resp);
++
+ bool IHS_ClientAuthorizationRequest(IHS_Client *client, const IHS_HostInfo *host, const char *pin) {
+     if (client->taskHandles.authorization) {
+         return false;
+     }
+-    IHS_AuthorizationState *state = malloc(sizeof(IHS_AuthorizationState));
++    IHS_AuthorizationState *state = calloc(1, sizeof(IHS_AuthorizationState));
++    if (!state) return false;
+     state->client = client;
+     state->host = *host;
+     strncpy(state->deviceName, client->base.deviceName, sizeof(state->deviceName) - 1);
+     strncpy(state->pin, pin, sizeof(state->pin) - 1);
++    state->pin[sizeof(state->pin) - 1] = '\0';
++    state->requestId = IHS_CryptoRandomUInt32();
++    if (!IHS_AuthorizationKeyExchangeInit(&state->keyExchange, state->pin)) {
++        IHS_AuthorizationKeyExchangeClear(&state->keyExchange);
++        free(state);
++        return false;
++    }
++    IHS_TimerLock(client->timers);
+     IHS_BaseLock(&client->base);
+     client->taskHandles.authorization = IHS_TimerTaskStart(client->timers, AuthorizationRequestTimer,
+                                                            AuthorizationRequestCleanup, 0, state);
+     IHS_BaseUnlock(&client->base);
++    IHS_TimerUnlock(client->timers);
+     return true;
+ }
+ 
+@@ -86,6 +102,22 @@
+     }
+     IHS_AuthorizationState *state = IHS_TimerTaskGetContext(task);
+     CMsgRemoteDeviceAuthorizationResponse *resp = (CMsgRemoteDeviceAuthorizationResponse *) message;
++    if (resp == NULL) {
++        IHS_ClientLog(client, IHS_LogLevelWarn, "Authorization", "Malformed authorization response");
++        return;
++    }
++    IHS_ClientLog(client, IHS_LogLevelInfo, "Authorization",
++                  "Authorization response result=%d steamid=%llu auth_key=%zu device_token=%zu",
++                  (int) resp->result, (unsigned long long) resp->steamid,
++                  resp->has_auth_key ? resp->auth_key.len : 0,
++                  resp->has_device_token ? resp->device_token.len : 0);
++    if (resp->has_auth_key) {
++        // Like the official client, a response carrying the host's half of the key exchange is
++        // handled as such, whatever its result says.
++        AuthorizationKeyExchange(client, state, resp);
++        IHS_TimerTaskStop(task);
++        return;
++    }
+     switch (resp->result) {
+         case k_ERemoteDeviceAuthorizationInProgress:
+             if (client->callbacks.authorization && client->callbacks.authorization->progress) {
+@@ -156,10 +188,18 @@
+     IHS_CryptoRSAEncrypt(serTicket, serTicketLen, pubKey, pubKeyLen, encryptedRequest.data,
+                          &encryptedRequest.len);
+ 
++    uint8_t authKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    IHS_AuthorizationKeyExchangeMaskedKey(&state->keyExchange, authKey);
++
+     CMsgRemoteDeviceAuthorizationRequest request = CMSG_REMOTE_DEVICE_AUTHORIZATION_REQUEST__INIT;
+     request.device_name = state->deviceName;
+     request.device_token = deviceToken;
+     request.encrypted_request = encryptedRequest;
++    request.has_auth_key = true;
++    request.auth_key.data = authKey;
++    request.auth_key.len = sizeof(authKey);
++    request.has_request_id = true;
++    request.request_id = state->requestId;
+ 
+     IHS_SocketAddress address = state->host.address;
+     IHS_ClientSend(client, address, k_ERemoteDeviceAuthorizationRequest, (ProtobufCMessage *) &request);
+@@ -185,11 +225,48 @@
+     ticket->device_name = client->base.deviceName;
+ }
+ 
++static void AuthorizationKeyExchange(IHS_Client *client, IHS_AuthorizationState *state,
++                                     const CMsgRemoteDeviceAuthorizationResponse *resp) {
++    uint8_t secretKey[IHS_CRYPTO_SHA256_SIZE];
++    bool ok = resp->has_device_token &&
++              IHS_AuthorizationKeyExchangeComplete(&state->keyExchange, resp->auth_key.data,
++                                                   resp->auth_key.len, resp->device_token.data,
++                                                   resp->device_token.len, client->base.deviceId,
++                                                   secretKey);
++
++    CMsgRemoteDeviceAuthorizationConfirmed confirmed =
++            CMSG_REMOTE_DEVICE_AUTHORIZATION_CONFIRMED__INIT;
++    confirmed.result = ok ? k_ERemoteDeviceAuthorizationSuccess : k_ERemoteDeviceAuthorizationDenied;
++    IHS_ClientSend(client, state->host.address, k_ERemoteDeviceAuthorizationConfirmed,
++                   (ProtobufCMessage *) &confirmed);
++
++    if (!ok) {
++        IHS_ClientLog(client, IHS_LogLevelWarn, "Authorization",
++                      "Key exchange with host %s failed (wrong PIN?)", state->host.hostname);
++        if (client->callbacks.authorization && client->callbacks.authorization->failed) {
++            client->callbacks.authorization->failed(client, &state->host, IHS_AuthorizationDenied,
++                                                    client->callbackContexts.authorization);
++        }
++        return;
++    }
++
++    IHS_ClientLog(client, IHS_LogLevelInfo, "Authorization",
++                  "Key exchange with host %s succeeded, switching to its secret key",
++                  state->host.hostname);
++    IHS_BaseSetSecretKey(&client->base, secretKey);
++    memset(secretKey, 0, sizeof(secretKey));
++    if (client->callbacks.authorization && client->callbacks.authorization->success) {
++        client->callbacks.authorization->success(client, &state->host, resp->steamid,
++                                                 client->callbackContexts.authorization);
++    }
++}
++
+ static void AuthorizationRequestCleanup(void *data) {
+     IHS_AuthorizationState *state = data;
+     IHS_Client *client = state->client;
+     IHS_BaseLock(&client->base);
+     client->taskHandles.authorization = NULL;
+     IHS_BaseUnlock(&client->base);
++    IHS_AuthorizationKeyExchangeClear(&state->keyExchange);
+     free(data);
+ }
+\ No newline at end of file
+diff -ruN a/src/client/authorization_kx.c b/src/client/authorization_kx.c
+--- a/src/client/authorization_kx.c
++++ b/src/client/authorization_kx.c
+@@ -0,0 +1,88 @@
++/*
++ *  _____  _   _  _____  _  _  _
++ * |_   _|| | | |/  ___|| |(_)| |     Steam
++ *   | |  | |_| |\ `--. | | _ | |__     In-Home
++ *   | |  |  _  | `--. \| || || '_ \      Streaming
++ *  _| |_ | | | |/\__/ /| || || |_) |       Library
++ *  \___/ \_| |_/\____/ |_||_||_.__/
++ *
++ * Copyright (c) 2026 Simone Caronni <https://github.com/scaronni>.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 3 of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "authorization_kx.h"
++#include "endianness.h"
++
++#include <string.h>
++
++bool IHS_AuthorizationKeyExchangeInit(IHS_AuthorizationKeyExchange *kx, const char *pin) {
++    memset(kx, 0, sizeof(*kx));
++    if (IHS_CryptoRandomBytes(kx->privateKey, sizeof(kx->privateKey)) != 0) {
++        return false;
++    }
++    if (IHS_CryptoX25519PublicKey(kx->privateKey, kx->publicKey) != 0) {
++        return false;
++    }
++    return IHS_CryptoSHA256((const uint8_t *) pin, strlen(pin), kx->pinHash) == 0;
++}
++
++void IHS_AuthorizationKeyExchangeMaskedKey(const IHS_AuthorizationKeyExchange *kx,
++                                           uint8_t out[IHS_CRYPTO_X25519_KEY_SIZE]) {
++    for (size_t i = 0; i < IHS_CRYPTO_X25519_KEY_SIZE; i++) {
++        out[i] = kx->publicKey[i] ^ kx->pinHash[i];
++    }
++}
++
++bool IHS_AuthorizationKeyExchangeComplete(const IHS_AuthorizationKeyExchange *kx,
++                                          const uint8_t *hostAuthKey, size_t hostAuthKeyLen,
++                                          const uint8_t *hostDeviceToken, size_t hostDeviceTokenLen,
++                                          uint64_t deviceId, uint8_t secretKey[IHS_CRYPTO_SHA256_SIZE]) {
++    if (hostAuthKey == NULL || hostAuthKeyLen != IHS_CRYPTO_X25519_KEY_SIZE || hostDeviceToken == NULL) {
++        return false;
++    }
++    uint8_t hostPublicKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    for (size_t i = 0; i < IHS_CRYPTO_X25519_KEY_SIZE; i++) {
++        hostPublicKey[i] = hostAuthKey[i] ^ kx->pinHash[i];
++    }
++    uint8_t secret[IHS_CRYPTO_SHA256_SIZE];
++    if (IHS_CryptoKeyExchange(kx->privateKey, hostPublicKey, secret) != 0) {
++        return false;
++    }
++
++    // The host proves it derived the same secret by encrypting our device ID with it.
++    uint8_t token[64];
++    size_t tokenLen = sizeof(token);
++    bool ok = hostDeviceTokenLen <= sizeof(token) + IHS_CRYPTO_AES_BLOCK_SIZE &&
++              IHS_CryptoSymmetricDecrypt(hostDeviceToken, hostDeviceTokenLen, secret, sizeof(secret), token,
++                                         &tokenLen) == 0;
++    uint64_t tokenDeviceId = 0;
++    if (ok && tokenLen == 8) {
++        IHS_ReadUInt64LE(token, &tokenDeviceId);
++    }
++    ok = ok && tokenLen == 8 && tokenDeviceId == deviceId;
++    if (ok) {
++        memcpy(secretKey, secret, sizeof(secret));
++    }
++    memset(secret, 0, sizeof(secret));
++    return ok;
++}
++
++void IHS_AuthorizationKeyExchangeClear(IHS_AuthorizationKeyExchange *kx) {
++    volatile uint8_t *p = (volatile uint8_t *) kx;
++    for (size_t i = 0; i < sizeof(*kx); i++) {
++        p[i] = 0;
++    }
++}
+diff -ruN a/src/client/authorization_kx.h b/src/client/authorization_kx.h
+--- a/src/client/authorization_kx.h
++++ b/src/client/authorization_kx.h
+@@ -0,0 +1,70 @@
++/*
++ *  _____  _   _  _____  _  _  _
++ * |_   _|| | | |/  ___|| |(_)| |     Steam
++ *   | |  | |_| |\ `--. | | _ | |__     In-Home
++ *   | |  |  _  | `--. \| || || '_ \      Streaming
++ *  _| |_ | | | |/\__/ /| || || |_) |       Library
++ *  \___/ \_| |_/\____/ |_||_||_.__/
++ *
++ * Copyright (c) 2026 Simone Caronni <https://github.com/scaronni>.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 3 of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "crypto.h"
++
++/**
++ * Device side of the PIN-masked key exchange current Steam uses to pair devices, as done by the official Steam Link
++ * client (reversed from Steam Link 1.3.32, the code logging "BHandleKeyExchangeAuthorization").
++ *
++ * The device sends its X25519 public key XOR SHA256(PIN) as auth_key in CMsgRemoteDeviceAuthorizationRequest. Once
++ * the user has typed the PIN, the host answers with its own public key masked the same way, plus device_token =
++ * SymmetricEncrypt(u64le device ID) under secret = SHA256(X25519(private key, peer public key)). The device checks
++ * the token, replies with CMsgRemoteDeviceAuthorizationConfirmed and from then on uses the secret as the secret key
++ * for that host. Hosts no longer complete a pairing with the key escrow ticket alone: they answer Failed.
++ */
++typedef struct IHS_AuthorizationKeyExchange {
++    uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    uint8_t publicKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    uint8_t pinHash[IHS_CRYPTO_SHA256_SIZE];
++} IHS_AuthorizationKeyExchange;
++
++/**
++ * Generate a key pair for one authorization attempt.
++ */
++bool IHS_AuthorizationKeyExchangeInit(IHS_AuthorizationKeyExchange *kx, const char *pin);
++
++/**
++ * Our public key XOR SHA256(PIN), for CMsgRemoteDeviceAuthorizationRequest.auth_key.
++ */
++void IHS_AuthorizationKeyExchangeMaskedKey(const IHS_AuthorizationKeyExchange *kx,
++                                           uint8_t out[IHS_CRYPTO_X25519_KEY_SIZE]);
++
++/**
++ * Unmask the host's auth_key, derive the shared secret and check the host's device_token decrypts to our device ID.
++ * @return true and the new secret key on success
++ */
++bool IHS_AuthorizationKeyExchangeComplete(const IHS_AuthorizationKeyExchange *kx,
++                                          const uint8_t *hostAuthKey, size_t hostAuthKeyLen,
++                                          const uint8_t *hostDeviceToken, size_t hostDeviceTokenLen,
++                                          uint64_t deviceId, uint8_t secretKey[IHS_CRYPTO_SHA256_SIZE]);
++
++void IHS_AuthorizationKeyExchangeClear(IHS_AuthorizationKeyExchange *kx);
+diff -ruN a/src/client/client.c b/src/client/client.c
+--- a/src/client/client.c
++++ b/src/client/client.c
+@@ -84,6 +84,14 @@
+     IHS_BaseSetLogFunction(&client->base, logFunction);
+ }
+ 
++void IHS_ClientGetSecretKey(IHS_Client *client, uint8_t *secretKey) {
++    IHS_BaseGetSecretKey(&client->base, secretKey);
++}
++
++void IHS_ClientSetSecretKey(IHS_Client *client, const uint8_t *secretKey) {
++    IHS_BaseSetSecretKey(&client->base, secretKey);
++}
++
+ void IHS_ClientStop(IHS_Client *client) {
+     IHS_BaseInterruptWorker(&client->base);
+ }
+diff -ruN a/src/client/discovery.c b/src/client/discovery.c
+--- a/src/client/discovery.c
++++ b/src/client/discovery.c
+@@ -35,15 +35,18 @@
+ static bool DiscoveryBroadcast(IHS_Client *client);
+ 
+ bool IHS_ClientStartDiscovery(IHS_Client *client, uint32_t interval) {
++    IHS_TimerLock(client->timers);
+     IHS_BaseLock(&client->base);
+     if (client->discoveryTimer != NULL) {
+         IHS_BaseUnlock(&client->base);
++        IHS_TimerUnlock(client->timers);
+         return false;
+     }
+     client->discoveryInterval = interval;
+     client->discoveryTimer = IHS_TimerTaskStart(client->timers, (IHS_TimerRunFunction *) DiscoveryTimerRun,
+                                                 (IHS_TimerEndFunction *) DiscoveryTimerEnd, 0, client);
+     IHS_BaseUnlock(&client->base);
++    IHS_TimerUnlock(client->timers);
+     return true;
+ }
+ 
+@@ -64,6 +67,8 @@
+                                  CMsgRemoteClientBroadcastHeader *header, ProtobufCMessage *message) {
+     if (header->msg_type == k_ERemoteClientBroadcastMsgStatus) {
+         CMsgRemoteClientBroadcastStatus *status = (CMsgRemoteClientBroadcastStatus *) message;
++        // Anyone on the network can send this
++        if (status == NULL || status->hostname == NULL) return;
+         IHS_HostInfo info;
+         info.clientId = header->client_id;
+         info.instanceId = header->instance_id;
+diff -ruN a/src/client/streaming.c b/src/client/streaming.c
+--- a/src/client/streaming.c
++++ b/src/client/streaming.c
+@@ -53,10 +53,12 @@
+     state->requestId = IHS_CryptoRandomUInt32();
+     state->lastMsgType = k_ERemoteClientBroadcastMsgDiscovery;
+     state->lastMsgTime = IHS_TimerNow();
++    IHS_TimerLock(client->timers);
+     IHS_BaseLock(&client->base);
+     client->taskHandles.streaming = IHS_TimerTaskStart(client->timers, StreamingRequestTimer, StreamingRequestCleanup,
+                                                        0, state);
+     IHS_BaseUnlock(&client->base);
++    IHS_TimerUnlock(client->timers);
+     return true;
+ }
+ 
+@@ -64,7 +66,7 @@
+                                  CMsgRemoteClientBroadcastHeader *header, ProtobufCMessage *message) {
+     IHS_UNUSED(address);
+     IHS_TimerTask *timer = client->taskHandles.streaming;
+-    if (!timer) return;
++    if (!timer || message == NULL) return;
+     IHS_StreamingState *state = IHS_TimerTaskGetContext(timer);
+     state->lastMsgType = header->msg_type;
+     state->lastMsgTime = IHS_TimerNow();
+diff -ruN a/src/crypto/impl_mbedtls.c b/src/crypto/impl_mbedtls.c
+--- a/src/crypto/impl_mbedtls.c
++++ b/src/crypto/impl_mbedtls.c
+@@ -33,6 +33,9 @@
+ #include <mbedtls/pk.h>
+ #include <mbedtls/ctr_drbg.h>
+ #include <mbedtls/entropy.h>
++#include <mbedtls/ecp.h>
++#include <mbedtls/sha256.h>
++#include <mbedtls/platform_util.h>
+ 
+ #define MIN(a, b) ((a) < (b) ? (a) : (b))
+ 
+@@ -246,4 +249,112 @@
+     uint32_t ret;
+     IHS_ReadUInt32LE(out, &ret);
+     return ret;
+-}
+\ No newline at end of file
++}
++
++int IHS_CryptoRandomBytes(uint8_t *out, size_t len) {
++    mbedtls_ctr_drbg_context ctr_drbg;
++    mbedtls_ctr_drbg_init(&ctr_drbg);
++    mbedtls_entropy_context entropy;
++    mbedtls_entropy_init(&entropy);
++    int ret = mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
++                                    (const unsigned char *) "@IHSlib@", 8);
++    if (ret == 0) {
++        ret = mbedtls_ctr_drbg_random(&ctr_drbg, out, len);
++    }
++    mbedtls_ctr_drbg_free(&ctr_drbg);
++    mbedtls_entropy_free(&entropy);
++    return ret;
++}
++
++int IHS_CryptoSHA256(const uint8_t *in, size_t inLen, uint8_t out[IHS_CRYPTO_SHA256_SIZE]) {
++#if MBEDTLS_VERSION_NUMBER >= 0x03000000
++    return mbedtls_sha256(in, inLen, out, 0);
++#else
++    return mbedtls_sha256_ret(in, inLen, out, 0);
++#endif
++}
++
++/**
++ * X25519 through mbedTLS' ECP module, which uses little endian X-only coordinates for Montgomery curves just like
++ * RFC 7748. peerPublicKey == NULL multiplies the base point, i.e. derives the public key.
++ */
++static int CryptoX25519(const uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                        const uint8_t peerPublicKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                        uint8_t out[IHS_CRYPTO_X25519_KEY_SIZE]) {
++    mbedtls_ecp_group grp;
++    mbedtls_mpi d;
++    mbedtls_ecp_point peer, result;
++    mbedtls_ctr_drbg_context ctr_drbg;
++    mbedtls_entropy_context entropy;
++    mbedtls_ecp_group_init(&grp);
++    mbedtls_mpi_init(&d);
++    mbedtls_ecp_point_init(&peer);
++    mbedtls_ecp_point_init(&result);
++    mbedtls_ctr_drbg_init(&ctr_drbg);
++    mbedtls_entropy_init(&entropy);
++
++    uint8_t scalar[IHS_CRYPTO_X25519_KEY_SIZE];
++    memcpy(scalar, privateKey, sizeof(scalar));
++    scalar[0] &= 248;
++    scalar[31] &= 127;
++    scalar[31] |= 64;
++
++    int ret;
++    size_t len = 0;
++    if ((ret = mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
++                                     (const unsigned char *) "@IHSlib@", 8)) != 0) {
++        goto exit;
++    }
++    if ((ret = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_CURVE25519)) != 0) {
++        goto exit;
++    }
++    if ((ret = mbedtls_mpi_read_binary_le(&d, scalar, sizeof(scalar))) != 0) {
++        goto exit;
++    }
++    if (peerPublicKey != NULL &&
++        (ret = mbedtls_ecp_point_read_binary(&grp, &peer, peerPublicKey, IHS_CRYPTO_X25519_KEY_SIZE)) != 0) {
++        goto exit;
++    }
++    if ((ret = mbedtls_ecp_mul(&grp, &result, &d, peerPublicKey != NULL ? &peer : &grp.G,
++                               mbedtls_ctr_drbg_random, &ctr_drbg)) != 0) {
++        goto exit;
++    }
++    if ((ret = mbedtls_ecp_point_write_binary(&grp, &result, MBEDTLS_ECP_PF_UNCOMPRESSED, &len, out,
++                                              IHS_CRYPTO_X25519_KEY_SIZE)) != 0) {
++        goto exit;
++    }
++    // A low order peer key yields all zeros, reject it like RFC 7748 suggests.
++    uint8_t acc = 0;
++    for (size_t i = 0; i < IHS_CRYPTO_X25519_KEY_SIZE; i++) {
++        acc |= out[i];
++    }
++    if (len != IHS_CRYPTO_X25519_KEY_SIZE || acc == 0) {
++        ret = MBEDTLS_ERR_ECP_INVALID_KEY;
++    }
++    exit:
++    mbedtls_platform_zeroize(scalar, sizeof(scalar));
++    mbedtls_ctr_drbg_free(&ctr_drbg);
++    mbedtls_entropy_free(&entropy);
++    mbedtls_ecp_point_free(&result);
++    mbedtls_ecp_point_free(&peer);
++    mbedtls_mpi_free(&d);
++    mbedtls_ecp_group_free(&grp);
++    return ret;
++}
++
++int IHS_CryptoX25519PublicKey(const uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                              uint8_t publicKey[IHS_CRYPTO_X25519_KEY_SIZE]) {
++    return CryptoX25519(privateKey, NULL, publicKey);
++}
++
++int IHS_CryptoKeyExchange(const uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                          const uint8_t peerPublicKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                          uint8_t secret[IHS_CRYPTO_SHA256_SIZE]) {
++    uint8_t shared[IHS_CRYPTO_X25519_KEY_SIZE];
++    int ret = CryptoX25519(privateKey, peerPublicKey, shared);
++    if (ret == 0) {
++        ret = IHS_CryptoSHA256(shared, sizeof(shared), secret);
++    }
++    mbedtls_platform_zeroize(shared, sizeof(shared));
++    return ret;
++}
+diff -ruN a/src/crypto.h b/src/crypto.h
+--- a/src/crypto.h
++++ b/src/crypto.h
+@@ -46,4 +46,24 @@
+ int IHS_CryptoRSAEncrypt(const uint8_t *in, size_t inLen, const uint8_t *key, size_t keyLen, uint8_t *out,
+                          size_t *outLen);
+ 
+-uint32_t IHS_CryptoRandomUInt32();
+\ No newline at end of file
++uint32_t IHS_CryptoRandomUInt32();
++
++#define IHS_CRYPTO_SHA256_SIZE 32
++#define IHS_CRYPTO_X25519_KEY_SIZE 32
++
++int IHS_CryptoRandomBytes(uint8_t *out, size_t len);
++
++int IHS_CryptoSHA256(const uint8_t *in, size_t inLen, uint8_t out[IHS_CRYPTO_SHA256_SIZE]);
++
++/**
++ * Derive the X25519 (RFC 7748) public key of a private key made of 32 random bytes.
++ */
++int IHS_CryptoX25519PublicKey(const uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                              uint8_t publicKey[IHS_CRYPTO_X25519_KEY_SIZE]);
++
++/**
++ * Steam's CCrypto::PerformKeyExchange: SHA-256 of the X25519 shared secret.
++ */
++int IHS_CryptoKeyExchange(const uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                          const uint8_t peerPublicKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                          uint8_t secret[IHS_CRYPTO_SHA256_SIZE]);
+\ No newline at end of file
+diff -ruN a/src/hid/report.c b/src/hid/report.c
+--- a/src/hid/report.c
++++ b/src/hid/report.c
+@@ -60,6 +60,16 @@
+     free(holder->pendingCurrent);
+ }
+ 
++static void Stash(IHS_HIDReportHolder *holder, const uint8_t *current, size_t len) {
++    if (len > holder->bufferCapacity) {
++        holder->lastSent = realloc(holder->lastSent, len);
++        holder->pendingCurrent = realloc(holder->pendingCurrent, len);
++        holder->bufferCapacity = len;
++    }
++    memcpy(holder->pendingCurrent, current, len);
++    holder->pendingCurrentLen = len;
++}
++
+ // Capture `current` as the pending state for the next send and decide whether to skip
+ // because the bytes are byte-identical to what was last flushed. Allocates the two scratch
+ // buffers lazily and grows them on demand. Returns true if the caller should drop.
+@@ -68,13 +78,7 @@
+         memcmp(holder->lastSent, current, len) == 0) {
+         return true;
+     }
+-    if (len > holder->bufferCapacity) {
+-        holder->lastSent = realloc(holder->lastSent, len);
+-        holder->pendingCurrent = realloc(holder->pendingCurrent, len);
+-        holder->bufferCapacity = len;
+-    }
+-    memcpy(holder->pendingCurrent, current, len);
+-    holder->pendingCurrentLen = len;
++    Stash(holder, current, len);
+     return false;
+ }
+ 
+@@ -84,9 +88,9 @@
+ 
+ void IHS_HIDReportHolderAddFull(IHS_HIDReportHolder *holder, const uint8_t *current, size_t len) {
+     assert(holder->reportLength >= len);
+-    if (DedupAndStash(holder, current, len)) {
+-        return;
+-    }
++    // Never dropped, even if nothing changed: a full report is sent because the host asked for it, or in
++    // case it missed something.
++    Stash(holder, current, len);
+     uint8_t *data = IHS_BufferPointerForAppend(&holder->dataBuffer, len);
+     memcpy(data, current, len);
+     holder->dataBuffer.size += len;
+diff -ruN a/src/ihs_queue.c b/src/ihs_queue.c
+--- a/src/ihs_queue.c
++++ b/src/ihs_queue.c
+@@ -112,6 +112,16 @@
+     return NULL;
+ }
+ 
++IHS_QueueItem *IHS_QueueFind(const IHS_Queue *queue, IHS_QueuePredicateFunction *predicate, void *predicateContext) {
++    assert(queue != NULL);
++    assert(predicate != NULL);
++    for (QueueNode *cur = queue->head; cur != NULL; cur = cur->next) {
++        IHS_QueueItem *item = ItemFromNode(cur);
++        if (predicate(item, predicateContext)) return item;
++    }
++    return NULL;
++}
++
+ size_t IHS_QueuePollEach(IHS_Queue *queue, IHS_QueuePredicateFunction *predicate, void *predicateContext,
+                          IHS_QueueConsumerFunction *destroy, void *destroyContext) {
+     assert(queue != NULL);
+@@ -121,8 +131,10 @@
+     QueueNode *cur = queue->head, *prev = NULL;
+     while (cur != NULL) {
+         IHS_QueueItem *item = ItemFromNode(cur);
++        const bool remove = predicate(item, predicateContext);
++        /* Read afterwards: the predicate may have appended to the queue */
+         QueueNode *next = cur->next;
+-        if (predicate(item, predicateContext)) {
++        if (remove) {
+             if (prev != NULL) {
+                 prev->next = next;
+             } else {
+diff -ruN a/src/ihs_queue.h b/src/ihs_queue.h
+--- a/src/ihs_queue.h
++++ b/src/ihs_queue.h
+@@ -74,6 +74,9 @@
+  */
+ IHS_QueueItem *IHS_QueuePollBy(IHS_Queue *queue, IHS_QueuePredicateFunction *predicate, void *predicateContext);
+ 
++/** Like IHS_QueuePollBy, but leaves the item in the queue. */
++IHS_QueueItem *IHS_QueueFind(const IHS_Queue *queue, IHS_QueuePredicateFunction *predicate, void *predicateContext);
++
+ /**
+  * Iterate through all items by calling \p predicate. If it returns true, remove the item from the queue after calling
+  * \p destroy. The memory allocated for item will be freed.
+diff -ruN a/src/ihs_timer.c b/src/ihs_timer.c
+--- a/src/ihs_timer.c
++++ b/src/ihs_timer.c
+@@ -135,6 +135,16 @@
+     return task;
+ }
+ 
++void IHS_TimerLock(IHS_Timer *timer) {
++    assert(timer != NULL);
++    IHS_MutexLock(timer->mutex);
++}
++
++void IHS_TimerUnlock(IHS_Timer *timer) {
++    assert(timer != NULL);
++    IHS_MutexUnlock(timer->mutex);
++}
++
+ void IHS_TimerTaskStop(IHS_TimerTask *task) {
+     assert(task != NULL);
+     IHS_Timer *timer = task->timer;
+@@ -146,7 +156,10 @@
+ 
+ void IHS_TimerTaskStopImmediate(IHS_TimerTask *task) {
+     assert(task != NULL);
+-    IHS_Timer *timer = task->timer;
++    IHS_TimerStopTaskImmediate(task->timer, task);
++}
++
++void IHS_TimerStopTaskImmediate(IHS_Timer *timer, IHS_TimerTask *task) {
+     assert(timer != NULL);
+     // Snapshot the end callback under timer->mutex, then release before invoking it.
+     // SDL mutexes are recursive so the same-thread re-entry on timer->mutex would
+diff -ruN a/src/ihs_timer.h b/src/ihs_timer.h
+--- a/src/ihs_timer.h
++++ b/src/ihs_timer.h
+@@ -54,6 +54,14 @@
+                                   uint64_t timeout, void *context);
+ 
+ /**
++ * Tasks run with this lock held, and may take the lock of a client or session then. Code that holds
++ * one of those while it starts a task has to take this lock first, or both threads can wait forever.
++ */
++void IHS_TimerLock(IHS_Timer *timer);
++
++void IHS_TimerUnlock(IHS_Timer *timer);
++
++/**
+  * Ask a timer task to stop. It will be ended and freed in next timer loop.
+  * @param task Timer task to stop
+  */
+@@ -65,6 +73,12 @@
+  */
+ void IHS_TimerTaskStopImmediate(IHS_TimerTask *task);
+ 
++/**
++ * Same, for a task that may have ended on the timer thread already: it is only looked up, never
++ * accessed. Once this returns the task's end callback has run and is not running any more.
++ */
++void IHS_TimerStopTaskImmediate(IHS_Timer *timer, IHS_TimerTask *task);
++
+ void *IHS_TimerTaskGetContext(IHS_TimerTask *task);
+ 
+ int IHS_TimerTaskGetRunCount(const IHS_TimerTask *task);
+diff -ruN a/src/session/channels/ch_control.c b/src/session/channels/ch_control.c
+--- a/src/session/channels/ch_control.c
++++ b/src/session/channels/ch_control.c
+@@ -38,6 +38,9 @@
+ 
+ #include "ihs_buffer_ext.h"
+ 
++/* Everything behind a lost message waits here until the host has sent that one again */
++#define CONTROL_WINDOW 1024
++
+ static bool IsMessageEncrypted(EStreamControlMessage type);
+ 
+ static size_t EncryptedMessageCapacity(size_t plainSize);
+@@ -138,7 +141,7 @@
+ static void OnControlInit(IHS_SessionChannel *channel, const void *data) {
+     IHS_UNUSED(data);
+     IHS_SessionChannelControl *control = (IHS_SessionChannelControl *) channel;
+-    control->framePacketWindow = IHS_SessionPacketsWindowCreate(128);
++    control->framePacketWindow = IHS_SessionPacketsWindowCreate(CONTROL_WINDOW);
+ }
+ 
+ static void OnControlDeinit(IHS_SessionChannel *channel) {
+@@ -152,12 +155,21 @@
+     switch (packet->header.type) {
+         case IHS_SessionPacketTypeReliable:
+         case IHS_SessionPacketTypeReliableFrag:
++        {
++            const uint32_t timestamp = packet->header.sendTimestamp;
++            uint16_t complete;
+             if (!IHS_SessionPacketsWindowAdd(window, packet)) {
+-                IHS_SessionLog(channel->session, IHS_LogLevelError, "Control", "Frames window overflow");
+-                IHS_SessionDisconnect(channel->session);
++                /* Not confirmed, so it will be sent again */
++                IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Control", "No room for packet %u",
++                               packet->header.packetId);
++            }
++            /* The host takes this as a confirmation of all earlier packets too. Naming a packet that came
++             * after a missing one would mean that the missing one is never sent again. */
++            if (IHS_SessionPacketsWindowComplete(window, &complete)) {
++                IHS_SessionChannelPacketAck(channel, complete, timestamp);
+             }
+-            IHS_SessionChannelPacketAck(channel, packet->header.packetId, true);
+             break;
++        }
+         case IHS_SessionPacketTypeACK:
+         case IHS_SessionPacketTypeNACK:
+             // Stop retransmit of the packet
+diff -ruN a/src/session/channels/ch_control_negotiation.c b/src/session/channels/ch_control_negotiation.c
+--- a/src/session/channels/ch_control_negotiation.c
++++ b/src/session/channels/ch_control_negotiation.c
+@@ -124,21 +124,34 @@
+     config.selected_video_codec = videoCodec;
+ 
+     CStreamVideoMode availableVideoMode = CSTREAM_VIDEO_MODE__INIT;
+-    availableVideoMode.width = 1920;
+-    availableVideoMode.height = 1080;
+-    PROTOBUF_C_SET_VALUE(availableVideoMode, refresh_rate_numerator, 5994);
++    const int32_t maxWidth = ihsConf.maxWidth > 0 ? ihsConf.maxWidth : 0;
++    const int32_t maxHeight = ihsConf.maxHeight > 0 ? ihsConf.maxHeight : 0;
++    const uint32_t maxFramerate = ihsConf.maxFramerate > 0 ? ihsConf.maxFramerate * 100 : 5994;
++    const int32_t maxBitrateKbps = ihsConf.maxBitrateKbps > 0 ? ihsConf.maxBitrateKbps : 30000;
++    availableVideoMode.width = maxWidth > 0 ? maxWidth : 1920;
++    availableVideoMode.height = maxHeight > 0 ? maxHeight : 1080;
++    PROTOBUF_C_SET_VALUE(availableVideoMode, refresh_rate_numerator, maxFramerate);
+     PROTOBUF_C_SET_VALUE(availableVideoMode, refresh_rate_denominator, 100);
+ 
+     CStreamVideoMode *availableVideoModes[] = {&availableVideoMode};
+     config.n_available_video_modes = 1;
+     config.available_video_modes = availableVideoModes;
+ 
+-    PROTOBUF_C_SET_VALUE(config, enable_remote_hid, 0);
++    /* Gamepads reach the host over the remote HID channel, which stays dead unless the client
++     * enables it here. Mirror what the host offers, like the official client does. */
++    IHS_SessionLog(session, IHS_LogLevelInfo, "Negotiation",
++                   "Host offers: supports_remote_hid=%d supports_touch_input=%d",
++                   message->has_supports_remote_hid ? (int) message->supports_remote_hid : -1,
++                   message->has_supports_touch_input ? (int) message->supports_touch_input : -1);
++    PROTOBUF_C_SET_VALUE(config, enable_remote_hid, message->has_supports_remote_hid && message->supports_remote_hid);
++    if (message->has_supports_touch_input && message->supports_touch_input) {
++        PROTOBUF_C_SET_VALUE(config, enable_touch_input, 1);
++    }
+ 
+     CStreamingClientConfig clientConfig = CSTREAMING_CLIENT_CONFIG__INIT;
+ 
+-    PROTOBUF_C_SET_VALUE(clientConfig, maximum_resolution_x, 0);
+-    PROTOBUF_C_SET_VALUE(clientConfig, maximum_resolution_y, 0);
++    PROTOBUF_C_SET_VALUE(clientConfig, maximum_resolution_x, maxWidth);
++    PROTOBUF_C_SET_VALUE(clientConfig, maximum_resolution_y, maxHeight);
+     PROTOBUF_C_SET_VALUE(clientConfig, enable_hardware_decoding, true);
+     PROTOBUF_C_SET_VALUE(clientConfig, enable_performance_overlay, true);
+     if (ihsConf.enableAudio) {
+@@ -154,10 +167,11 @@
+         PROTOBUF_C_SET_VALUE(clientConfig, enable_microphone_streaming, true);
+     }
+     PROTOBUF_C_SET_VALUE(clientConfig, enable_video_streaming, true);
+-    PROTOBUF_C_SET_VALUE(clientConfig, maximum_framerate_numerator, 5994);
++    PROTOBUF_C_SET_VALUE(clientConfig, enable_input_streaming, true);
++    PROTOBUF_C_SET_VALUE(clientConfig, maximum_framerate_numerator, maxFramerate);
+     PROTOBUF_C_SET_VALUE(clientConfig, maximum_framerate_denominator, 100);
+     PROTOBUF_C_SET_VALUE(clientConfig, quality, k_EStreamQualityBalanced);
+-    PROTOBUF_C_SET_VALUE(clientConfig, maximum_bitrate_kbps, 30000);
++    PROTOBUF_C_SET_VALUE(clientConfig, maximum_bitrate_kbps, maxBitrateKbps);
+     if (ihsConf.enableHevc) {
+         PROTOBUF_C_SET_VALUE(clientConfig, enable_video_hevc, true);
+     }
+@@ -174,8 +188,8 @@
+                              "\t\"VideoDisplayX\"\t\"1920\"\n\t\"VideoDisplayY\"\t\"1080\"\n"
+                              "\t\"VideoDisplayNameID\"\t\"JN-MD133BFHDR\"\n}\n";
+     PROTOBUF_C_SET_VALUE(clientCaps, system_can_suspend, true);
+-    PROTOBUF_C_SET_VALUE(clientCaps, maximum_decode_bitrate_kbps, 30000);
+-    PROTOBUF_C_SET_VALUE(clientCaps, maximum_burst_bitrate_kbps, 90000);
++    PROTOBUF_C_SET_VALUE(clientCaps, maximum_decode_bitrate_kbps, maxBitrateKbps);
++    PROTOBUF_C_SET_VALUE(clientCaps, maximum_burst_bitrate_kbps, maxBitrateKbps * 2);
+     if (ihsConf.enableHevc) {
+         PROTOBUF_C_SET_VALUE(clientCaps, supports_video_hevc, true);
+     }
+diff -ruN a/src/session/channels/ch_data.c b/src/session/channels/ch_data.c
+--- a/src/session/channels/ch_data.c
++++ b/src/session/channels/ch_data.c
+@@ -31,7 +31,8 @@
+ 
+ #include "ihs_buffer_ext.h"
+ 
+-#define DISCARD_DIFF IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(200)
++/* How long a frame may wait for a missing packet before the frames behind it move on */
++#define DISCARD_DIFF IHS_SESSION_PACKET_TIMESTAMP_FROM_MILLIS(60)
+ 
+ static void DataThreadWorker(IHS_SessionChannelData *channel);
+ 
+@@ -77,12 +78,21 @@
+     IHS_SessionChannelData *dataCh = (IHS_SessionChannelData *) channel;
+     assert(dataCh->window != NULL);
+     IHS_SessionPacketType type = packet->header.type;
+-    assert(type == IHS_SessionPacketTypeUnreliable || type == IHS_SessionPacketTypeUnreliableFrag);
++    if (type != IHS_SessionPacketTypeUnreliable && type != IHS_SessionPacketTypeUnreliableFrag) {
++        /* The host sends UnreliableNack here when one of our own packets on this channel (a
++         * "data lost" message) went missing. Common over the internet, and nothing to act on:
++         * what we asked for is stale by now. What the network sends must never be asserted on. */
++        IHS_SessionLog(channel->session, IHS_LogLevelDebug, "Data", "Ignoring packet type %u on %s channel",
++                       (unsigned) type, DataChannelName(channel->type));
++        return;
++    }
+     IHS_MutexLock(dataCh->windowLock);
+     if (!IHS_SessionPacketsWindowAdd(dataCh->window, packet)) {
+         IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Data", "%s channel items overflow! Available: %u",
+                        DataChannelName(channel->type), IHS_SessionPacketsWindowAvailable(dataCh->window));
+         IHS_SessionPacketsWindowDiscard(dataCh->window, 0);
++        /* The window starts over, so this packet always fits now */
++        IHS_SessionPacketsWindowAdd(dataCh->window, packet);
+         IHS_SessionChannelDataLost(channel);
+     }
+     IHS_CondSignal(dataCh->windowCond);
+@@ -116,7 +126,7 @@
+ static void DataThreadWorker(IHS_SessionChannelData *channel) {
+     const IHS_SessionChannelDataClass *cls = (const IHS_SessionChannelDataClass *) channel->base.cls;
+     IHS_SessionFrame frame;
+-    IHS_BufferInit(&frame.body, 1024, 1024 * 1024);
++    IHS_BufferInit(&frame.body, 1024, 8 * 1024 * 1024);
+     const char *channelName = DataChannelName(channel->base.type);
+     IHS_SessionLog(channel->base.session, IHS_LogLevelInfo, "Data", "Starting %s channel", channelName);
+     if (!cls->start((IHS_SessionChannel *) channel)) {
+@@ -127,16 +137,25 @@
+     IHS_SessionLog(channel->base.session, IHS_LogLevelInfo, "Data", "%s channel started", channelName);
+     while (!channel->interrupted) {
+         IHS_MutexLock(channel->windowLock);
+-        uint16_t discarded = IHS_SessionPacketsWindowDiscard(channel->window, DISCARD_DIFF);
+-        if (discarded > 0) {
+-            IHS_SessionLog(channel->base.session, IHS_LogLevelDebug, channelName, "Discarded %u packets", discarded);
+-        }
+-        bool hasFrame;
+-        while (!(hasFrame = IHS_SessionPacketsWindowPoll(channel->window, &frame))) {
+-            IHS_CondWait(channel->windowCond, channel->windowLock);
++        bool hasFrame = false;
++        for (;;) {
++            /* Checked with windowLock held, right before waiting. The interrupting thread signals
++             * under the same lock, so its wake-up can't fall in between and be missed. */
+             if (channel->interrupted) {
+                 break;
+             }
++            /* Checked on every wake-up: a frame that lost a packet never completes, and the frames
++             * behind it stay stuck until it is given up on. */
++            uint16_t discarded = IHS_SessionPacketsWindowDiscard(channel->window, DISCARD_DIFF);
++            if (discarded > 0) {
++                IHS_SessionLog(channel->base.session, IHS_LogLevelInfo, channelName,
++                               "Gave up on %u packet slots after a lost packet, %u still queued", discarded,
++                               IHS_SessionPacketsWindowSize(channel->window));
++            }
++            if ((hasFrame = IHS_SessionPacketsWindowPoll(channel->window, &frame))) {
++                break;
++            }
++            IHS_CondWait(channel->windowCond, channel->windowLock);
+         }
+         IHS_MutexUnlock(channel->windowLock);
+         if (hasFrame) {
+diff -ruN a/src/session/channels/ch_discovery.c b/src/session/channels/ch_discovery.c
+--- a/src/session/channels/ch_discovery.c
++++ b/src/session/channels/ch_discovery.c
+@@ -83,7 +83,8 @@
+         // run the end callback after IHS_SessionDestroy had already freed the channel
+         // — DisconnectTimerEnd writes to discoveryChannel->disconnectTimerTask and
+         // calls OnDisconnect, both on freed memory.
+-        IHS_TimerTaskStopImmediate(discoveryCh->disconnectTimerTask);
++        // It may be ending on the timer thread at this very moment, so it must not be accessed.
++        IHS_TimerStopTaskImmediate(channel->session->timers, discoveryCh->disconnectTimerTask);
+     }
+ }
+ 
+diff -ruN a/src/session/channels/channel.c b/src/session/channels/channel.c
+--- a/src/session/channels/channel.c
++++ b/src/session/channels/channel.c
+@@ -197,11 +197,10 @@
+     return ret;
+ }
+ 
+-void IHS_SessionChannelPacketAck(IHS_SessionChannel *channel, int32_t packetId, bool ok) {
++void IHS_SessionChannelPacketAck(IHS_SessionChannel *channel, uint16_t packetId, uint32_t timestamp) {
+     IHS_SessionPacket packet;
+-    IHS_SessionPacketType type = ok ? IHS_SessionPacketTypeACK : IHS_SessionPacketTypeNACK;
+-    IHS_SessionChannelInitializePacket(channel, &packet, type, true, packetId);
+-    IHS_BufferAppendUInt32LE(&packet.body, IHS_SessionPacketTimestamp());
++    IHS_SessionChannelInitializePacket(channel, &packet, IHS_SessionPacketTypeACK, true, packetId);
++    IHS_BufferAppendUInt32LE(&packet.body, timestamp);
+     IHS_SessionChannelQueuePacket(channel, &packet, false);
+     IHS_SessionPacketClear(&packet, true);
+ }
+diff -ruN a/src/session/channels/channel.h b/src/session/channels/channel.h
+--- a/src/session/channels/channel.h
++++ b/src/session/channels/channel.h
+@@ -113,4 +113,8 @@
+ 
+ bool IHS_SessionChannelQueueFrame(IHS_SessionChannel *channel, IHS_SessionFrame *frame, bool enableRetransmit);
+ 
+-void IHS_SessionChannelPacketAck(IHS_SessionChannel *channel, int32_t packetId, bool ok);
++/**
++ * Confirms this packet and all before it.
++ * @param timestamp The sendTimestamp of the packet that is answered. The host measures the round trip with it.
++ */
++void IHS_SessionChannelPacketAck(IHS_SessionChannel *channel, uint16_t packetId, uint32_t timestamp);
+diff -ruN a/src/session/channels/video/ch_data_video.c b/src/session/channels/video/ch_data_video.c
+--- a/src/session/channels/video/ch_data_video.c
++++ b/src/session/channels/video/ch_data_video.c
+@@ -43,6 +43,10 @@
+ #include "frame_h264.h"
+ #include "frame_hevc.h"
+ 
++/* Milliseconds */
++#define KEYFRAME_WAIT_MIN 200
++#define KEYFRAME_WAIT_MAX 800
++
+ typedef struct IHS_SessionChannelVideo {
+     IHS_SessionChannelData base;
+     IHS_StreamVideoConfig config;
+@@ -51,6 +55,8 @@
+         uint16_t lastFrameId;
+         uint16_t frameCounter;
+         uint64_t waitingKeyFrame;
++        /* How long to wait before asking for it again */
++        uint32_t keyFrameWait;
+         uint64_t lastStatsTime;
+         bool frameStarted;
+         bool frameFinished;
+@@ -166,7 +172,7 @@
+         memcpy(videoCh->config.codecData, message->codec_data.data, message->codec_data.len);
+     }
+     videoCh->stateMutex = IHS_MutexCreate();
+-    IHS_BufferInit(&videoCh->frame.buffer, 128 * 1024/*128KB*/, 2048 * 1024/*2MB*/);
++    IHS_BufferInit(&videoCh->frame.buffer, 128 * 1024/*128KB*/, 8 * 1024 * 1024/*8MB*/);
+     IHS_VideoPartialFramesInit(&videoCh->frame.partial);
+     IHS_SessionChannelDataInit(channel, 2048);
+ }
+@@ -225,13 +231,23 @@
+     if (vhead.flags & VideoFrameFlagKeyFrame) {
+         DiscardPending(videoCh);
+         videoCh->states.waitingKeyFrame = 0;
++        videoCh->states.keyFrameWait = 0;
+         videoCh->states.expectedSequence = vhead.sequence;
+-        IHS_SessionLog(channel->session, IHS_LogLevelDebug, "Video", "Coming keyframe");
++        IHS_SessionLog(channel->session, IHS_LogLevelInfo, "Video", "Keyframe arriving, sequence %u",
++                       vhead.sequence);
+     }
+     if (videoCh->states.waitingKeyFrame > 0) {
+-        // Wait for 200ms after requesting keyframe. Then request again.
++        /* Every request brings a keyframe, and those are large. Asking again before the first can have
++         * arrived fills up a slow connection with keyframes that nobody needs any more. */
+         uint64_t now = IHS_TimerNow();
+-        if (now - videoCh->states.waitingKeyFrame >= 200) {
++        if (videoCh->states.keyFrameWait == 0) {
++            const uint32_t wait = 3 * (uint32_t) IHS_RetransmissionRoundTrip(&channel->session->retransmission);
++            videoCh->states.keyFrameWait = wait < KEYFRAME_WAIT_MIN ? KEYFRAME_WAIT_MIN :
++                                           wait > KEYFRAME_WAIT_MAX ? KEYFRAME_WAIT_MAX : wait;
++        }
++        if (now - videoCh->states.waitingKeyFrame >= videoCh->states.keyFrameWait) {
++            videoCh->states.keyFrameWait *= 2;
++            if (videoCh->states.keyFrameWait > KEYFRAME_WAIT_MAX) videoCh->states.keyFrameWait = KEYFRAME_WAIT_MAX;
+             IHS_SessionLog(channel->session, IHS_LogLevelWarn, "Video", "Keyframe wait timeout, re-request keyframe");
+             IHS_SessionChannelDataLost(channel);
+             videoCh->states.waitingKeyFrame = IHS_TimerNow();
+diff -ruN a/src/session/packet.c b/src/session/packet.c
+--- a/src/session/packet.c
++++ b/src/session/packet.c
+@@ -134,7 +134,8 @@
+ uint32_t IHS_SessionPacketTimestamp() {
+     struct timespec tp;
+     clock_gettime(CLOCK_MONOTONIC, &tp);
+-    uint64_t nsec = tp.tv_nsec * 65536 / 1000000000;
+-    uint32_t sec = tp.tv_sec * 65536;
++    // Cast before multiplying: `long` has 32 bits on many ARM systems, and an overflow makes the clock jump.
++    uint64_t nsec = (uint64_t) tp.tv_nsec * 65536 / 1000000000;
++    uint32_t sec = (uint32_t) ((uint64_t) tp.tv_sec * 65536);
+     return sec + nsec;
+ }
+\ No newline at end of file
+diff -ruN a/src/session/retransmission.c b/src/session/retransmission.c
+--- a/src/session/retransmission.c
++++ b/src/session/retransmission.c
+@@ -23,18 +23,46 @@
+  *
+  */
+ 
++#include <stdlib.h>
++
+ #include "retransmission.h"
+ #include "session_pri.h"
+ 
+-#define RETRANSMISSION_INTERVAL 10
+-#define RETRANSMISSION_ATTEMPTS 20
++/*
++ * The host handles control messages in order. If one of them never arrives, everything after it is stuck:
++ * the picture goes on, but no button or stick has any effect until the session ends. So a message is
++ * repeated until the host confirms it, and only a connection that is dead anyway makes us give up.
++ *
++ * How long to wait for the confirmation follows the measured round trip, much like TCP does it. Repeating
++ * sooner than an answer can possibly arrive only fills up a slow connection.
++ */
++#define RETRANSMISSION_FIRST_TIMEOUT 100
++#define RETRANSMISSION_MIN_TIMEOUT 20
++#define RETRANSMISSION_MAX_TIMEOUT 500
++#define RETRANSMISSION_GIVE_UP_AFTER 30000
++/* The counter in the packet header stops here */
++#define RETRANSMISSION_MAX_COUNT 20
++/* The host may never confirm a message at all, probably when its only answer got lost. After this many
++ * tries a message no longer says anything about how busy the connection is. */
++#define RETRANSMISSION_RECENT_COUNT 4
++/* A message can't be confirmed before all earlier ones have arrived. So when one is lost, those behind it most
++ * likely did arrive, and they wait this many times longer for the lost one to be repeated first. */
++#define RETRANSMISSION_WAITS_FOR_EARLIER 2
+ 
+ typedef struct IHS_QueueItem {
+     IHS_SessionPacket packet;
+-    IHS_TimerTask *task;
+     IHS_SessionRetransmission *retransmission;
++    /* Acknowledged. Guarded by the retransmission's lock, like the queue itself */
++    bool cancelled;
+ } PendingRetransmission;
+ 
++/*
++ * A pending item belongs to its timer task: only the task's end callback, on the timer thread,
++ * takes it out of the queue and frees it. An acknowledgement merely marks it, with the lock held
++ * while it is still queued. Stopping the task from the receiving thread instead can't be done
++ * safely: with an acknowledgement arriving just as the timer fires, both free the same memory.
++ */
++
+ typedef struct RetransmissionQuery {
+     IHS_SessionChannelId channelId;
+     uint16_t packetId;
+@@ -49,12 +77,23 @@
+ 
+ static bool RetransmissionIdenticalPredicate(PendingRetransmission *item, void *context);
+ 
+-static bool RetransmissionPacketPredicate(PendingRetransmission *item, void *context);
++static bool RetransmissionMarkCancelled(PendingRetransmission *item, void *context);
++
++static bool RetransmissionIsEarlier(PendingRetransmission *item, void *context);
++
++static uint32_t PacketAge(const IHS_SessionPacket *packet);
++
++static void MeasureRoundTrip(IHS_SessionRetransmission *retransmission, const IHS_SessionPacket *packet);
++
++static uint64_t RetransmissionTimeout(IHS_SessionRetransmission *retransmission, uint8_t retransmitCount);
+ 
+ void IHS_RetransmissionInit(IHS_SessionRetransmission *retransmission, IHS_Session *session) {
+     retransmission->session = session;
+     retransmission->lock = IHS_MutexCreate();
+     retransmission->queue = IHS_QueueCreate(sizeof(PendingRetransmission));
++    retransmission->unconfirmed = 0;
++    retransmission->roundTrip = retransmission->roundTripVariation = 0;
++    retransmission->timeout = RETRANSMISSION_FIRST_TIMEOUT;
+ }
+ 
+ void IHS_RetransmissionDeinit(IHS_SessionRetransmission *retransmission) {
+@@ -67,23 +106,35 @@
+ bool IHS_RetransmissionQueue(IHS_SessionRetransmission *retransmission, IHS_SessionPacket *packet) {
+     assert(packet->body.data != NULL);
+     assert(packet->body.offset == IHS_PACKET_HEADER_SIZE);
+-    if (packet->header.retransmitCount >= RETRANSMISSION_ATTEMPTS) {
++    if (PacketAge(packet) >= RETRANSMISSION_GIVE_UP_AFTER) {
++        IHS_SessionLog(retransmission->session, IHS_LogLevelWarn, "Retransmission",
++                       "Packet(channelId=%u, packetId=%u) was never confirmed", packet->header.channelId,
++                       packet->header.packetId);
+         return false;
+     }
+     PendingRetransmission *pending = IHS_QueueItemObtain(retransmission->queue);
+     pending->packet = *packet;
+     pending->retransmission = retransmission;
+-    pending->packet.header.retransmitCount++;
++    if (pending->packet.header.retransmitCount < RETRANSMISSION_MAX_COUNT) {
++        pending->packet.header.retransmitCount++;
++    }
+     IHS_BufferTransferOwnership(&packet->body, &pending->packet.body);
+-    pending->task = IHS_TimerTaskStart(retransmission->session->timers, RetransmissionTimerRun, RetransmissionTimerEnd,
+-                                       RETRANSMISSION_INTERVAL, pending);
++    const IHS_SessionPacketHeader header = pending->packet.header;
++    /* Queue it before its timer exists: that may fire, and free it, at any time from then on */
+     IHS_MutexLock(retransmission->lock);
+     IHS_QueueAppend(retransmission->queue, pending);
++    if (header.retransmitCount <= RETRANSMISSION_RECENT_COUNT) retransmission->unconfirmed++;
++    const uint64_t timeout = RetransmissionTimeout(retransmission, header.retransmitCount);
+     IHS_MutexUnlock(retransmission->lock);
++    IHS_TimerTask *task = IHS_TimerTaskStart(retransmission->session->timers, RetransmissionTimerRun,
++                                             RetransmissionTimerEnd, timeout, pending);
++    if (task == NULL) {
++        RetransmissionTimerEnd(pending);
++        return false;
++    }
+     IHS_SessionLog(retransmission->session, IHS_LogLevelVerbose, "Retransmission",
+                    "Queued Packet(channelId=%u, packetId=%u, fragmentId=%u), retransmitCount=%u",
+-                   pending->packet.header.channelId, pending->packet.header.packetId,
+-                   pending->packet.header.fragmentId, pending->packet.header.retransmitCount);
++                   header.channelId, header.packetId, header.fragmentId, header.retransmitCount);
+     return true;
+ }
+ 
+@@ -95,36 +146,95 @@
+             .fragmentId = fragmentId,
+     };
+     IHS_MutexLock(retransmission->lock);
+-    PendingRetransmission *match = IHS_QueuePollBy(retransmission->queue, RetransmissionPacketPredicate, &query);
++    bool found = false;
++    const PendingRetransmission *item;
++    while ((item = IHS_QueueFind(retransmission->queue, RetransmissionMarkCancelled, &query)) != NULL) {
++        found = true;
++        /* The others may have arrived long before */
++        if (item->packet.header.packetId == packetId) MeasureRoundTrip(retransmission, &item->packet);
++    }
+     IHS_MutexUnlock(retransmission->lock);
+-    if (match == NULL) {
+-        return false;
+-    } else if (match->task != NULL) {
+-        IHS_SessionLog(retransmission->session, IHS_LogLevelVerbose, "Retransmission",
+-                       "Cancelling Packet(channelId=%u, packetId=%u, fragmentId=%u), retransmitCount=%u",
+-                       channelId, packetId, fragmentId, match->packet.header.retransmitCount);
+-        IHS_TimerTask *task = match->task;
+-        match->task = NULL;
+-        IHS_TimerTaskStopImmediate(task);
++    return found;
++}
++
++uint32_t IHS_RetransmissionUnconfirmed(IHS_SessionRetransmission *retransmission) {
++    IHS_MutexLock(retransmission->lock);
++    const uint32_t count = retransmission->unconfirmed;
++    IHS_MutexUnlock(retransmission->lock);
++    return count;
++}
++
++int32_t IHS_RetransmissionRoundTrip(IHS_SessionRetransmission *retransmission) {
++    IHS_MutexLock(retransmission->lock);
++    const int32_t roundTrip = retransmission->roundTrip;
++    IHS_MutexUnlock(retransmission->lock);
++    return roundTrip;
++}
++
++/* Milliseconds since the packet was first made */
++static uint32_t PacketAge(const IHS_SessionPacket *packet) {
++    const uint32_t age = IHS_SessionPacketTimestamp() - packet->header.sendTimestamp;
++    /* In case the clock is a little behind */
++    return age > INT32_MAX ? 0 : IHS_SESSION_PACKET_TIMESTAMP_TO_MILLIS(age);
++}
++
++/* Called with the lock held */
++static void MeasureRoundTrip(IHS_SessionRetransmission *retransmission, const IHS_SessionPacket *packet) {
++    int32_t sample = (int32_t) PacketAge(packet);
++    /* After a repeat there is no telling which copy was confirmed, and the first may be too long ago.
++     * Growing step by step gets there too, if the round trip really is that long. */
++    if (packet->header.retransmitCount > 1 && sample > retransmission->timeout * 2) {
++        sample = retransmission->timeout * 2;
+     }
+-    return true;
++    if (retransmission->roundTrip == 0) {
++        retransmission->roundTrip = sample > 0 ? sample : 1;
++        retransmission->roundTripVariation = sample / 2;
++    } else {
++        const int32_t difference = sample - retransmission->roundTrip;
++        retransmission->roundTripVariation += (abs(difference) - retransmission->roundTripVariation) / 4;
++        retransmission->roundTrip += difference / 8;
++    }
++    int32_t timeout = retransmission->roundTrip + 4 * retransmission->roundTripVariation;
++    if (timeout < RETRANSMISSION_MIN_TIMEOUT) timeout = RETRANSMISSION_MIN_TIMEOUT;
++    if (timeout > RETRANSMISSION_MAX_TIMEOUT) timeout = RETRANSMISSION_MAX_TIMEOUT;
++    retransmission->timeout = timeout;
++}
++
++/* Twice as long after each repeat. Called with the lock held */
++static uint64_t RetransmissionTimeout(IHS_SessionRetransmission *retransmission, uint8_t retransmitCount) {
++    int32_t timeout = retransmission->timeout;
++    for (uint8_t i = 1; i < retransmitCount && timeout < RETRANSMISSION_MAX_TIMEOUT; i++) {
++        timeout *= 2;
++    }
++    return timeout < RETRANSMISSION_MAX_TIMEOUT ? timeout : RETRANSMISSION_MAX_TIMEOUT;
+ }
+ 
+ static void RetransmissionQueueItemDestroy(PendingRetransmission *item, void *context) {
++    /* The timers are gone by now, and took their items along. Nothing should be left. */
+     (void) context;
+-    IHS_TimerTask *task = item->task;
+-    item->task = NULL;
+-    if (task != NULL) {
+-        IHS_TimerTaskStopImmediate(task);
+-    }
++    IHS_SessionPacketClear(&item->packet, true);
+ }
+ 
+ static uint64_t RetransmissionTimerRun(int runCount, void *context) {
+-    (void) runCount;
+     PendingRetransmission *pending = context;
+     IHS_SessionRetransmission *retransmission = pending->retransmission;
+     IHS_SessionPacket *packet = &pending->packet;
+-    IHS_SessionQueuePacket(retransmission->session, packet, packet->header.retransmitCount < RETRANSMISSION_ATTEMPTS);
++    IHS_MutexLock(retransmission->lock);
++    const bool cancelled = pending->cancelled;
++    uint64_t wait = 0;
++    /* Only before its first repeat: if that doesn't help either, more than one message is lost */
++    if (!cancelled && packet->header.retransmitCount <= 1 && runCount < RETRANSMISSION_WAITS_FOR_EARLIER &&
++        IHS_QueueFind(retransmission->queue, RetransmissionIsEarlier, pending) != NULL) {
++        wait = RetransmissionTimeout(retransmission, packet->header.retransmitCount);
++    }
++    IHS_MutexUnlock(retransmission->lock);
++    if (cancelled) {
++        return 0;
++    }
++    if (wait > 0) {
++        return wait;
++    }
++    IHS_SessionQueuePacket(retransmission->session, packet, true);
+     assert(packet->body.data == NULL);
+     return 0;
+ }
+@@ -138,6 +248,7 @@
+                    pending->packet.header.retransmitCount);
+     IHS_MutexLock(retransmission->lock);
+     IHS_QueuePollBy(retransmission->queue, RetransmissionIdenticalPredicate, pending);
++    if (pending->packet.header.retransmitCount <= RETRANSMISSION_RECENT_COUNT) retransmission->unconfirmed--;
+     IHS_MutexUnlock(retransmission->lock);
+     IHS_SessionPacketClear(&pending->packet, true);
+     IHS_QueueItemFree(pending);
+@@ -147,9 +258,20 @@
+     return item == context;
+ }
+ 
+-static bool RetransmissionPacketPredicate(PendingRetransmission *item, void *context) {
++/* Matches a packet that has to be confirmed before this one can be */
++static bool RetransmissionIsEarlier(PendingRetransmission *item, void *context) {
++    const PendingRetransmission *pending = context;
++    return !item->cancelled && item->packet.header.channelId == pending->packet.header.channelId &&
++           (int16_t) (item->packet.header.packetId - pending->packet.header.packetId) < 0;
++}
++
++/* Matches a packet that was acknowledged, and marks it */
++static bool RetransmissionMarkCancelled(PendingRetransmission *item, void *context) {
+     RetransmissionQuery *query = context;
+-    return item->packet.header.channelId == query->channelId &&
+-           item->packet.header.packetId == query->packetId &&
+-           item->packet.header.fragmentId == query->fragmentId;
+-}
+\ No newline at end of file
++    if (item->cancelled || item->packet.header.channelId != query->channelId) return false;
++    /* IDs wrap at 16 bits */
++    const int16_t distance = (int16_t) (item->packet.header.packetId - query->packetId);
++    if (distance > 0 || (distance == 0 && item->packet.header.fragmentId != query->fragmentId)) return false;
++    item->cancelled = true;
++    return true;
++}
+diff -ruN a/src/session/retransmission.h b/src/session/retransmission.h
+--- a/src/session/retransmission.h
++++ b/src/session/retransmission.h
+@@ -36,6 +36,11 @@
+     IHS_Session *session;
+     IHS_Mutex *lock;
+     IHS_Queue *queue;
++    uint32_t unconfirmed;
++    /* Milliseconds, 0 before the first measurement */
++    int32_t roundTrip, roundTripVariation;
++    /* How long to wait for a confirmation before sending again */
++    int32_t timeout;
+ } IHS_SessionRetransmission;
+ 
+ void IHS_RetransmissionInit(IHS_SessionRetransmission *retransmission, IHS_Session *session);
+@@ -44,5 +49,12 @@
+ 
+ bool IHS_RetransmissionQueue(IHS_SessionRetransmission *retransmission, IHS_SessionPacket *packet);
+ 
++/** An acknowledgement stands for all earlier packets of the channel too */
+ bool IHS_RetransmissionCancel(IHS_SessionRetransmission *retransmission, IHS_SessionChannelId channelId,
+                               uint16_t packetId, uint16_t fragmentId);
++
++/** @return how many packets the host has not confirmed yet */
++uint32_t IHS_RetransmissionUnconfirmed(IHS_SessionRetransmission *retransmission);
++
++/** @return in milliseconds, 0 before the first measurement */
++int32_t IHS_RetransmissionRoundTrip(IHS_SessionRetransmission *retransmission);
+diff -ruN a/src/session/session.c b/src/session/session.c
+--- a/src/session/session.c
++++ b/src/session/session.c
+@@ -33,6 +33,7 @@
+ #include "crypto.h"
+ 
+ #include "session_pri.h"
++#include "ihs_udp.h"
+ #include "frame_stats.h"
+ 
+ #include "session/channels/channel.h"
+@@ -185,6 +186,10 @@
+     return IHS_RetransmissionCancel(&session->retransmission, channelId, packetId, fragmentId);
+ }
+ 
++uint32_t IHS_SessionUnconfirmedMessages(IHS_Session *session) {
++    return IHS_RetransmissionUnconfirmed(&session->retransmission);
++}
++
+ void IHS_SessionHIDAddProvider(IHS_Session *session, IHS_HIDProvider *provider) {
+     IHS_BaseLock(&session->base);
+     IHS_HIDManagerAddProvider(session->hidManager, provider);
+@@ -195,6 +200,30 @@
+     return &session->info;
+ }
+ 
++/* Only the receiving thread writes these */
++static void CountPacket(IHS_Session *session, const IHS_SessionPacketHeader *header) {
++    IHS_SessionPacketCounts *counts = &session->packetCounts;
++    if (header->type == IHS_SessionPacketTypeACK) {
++        counts->confirmations++;
++    } else if (header->channelId >= IHS_SessionChannelIdDataStart) {
++        if (header->type == IHS_SessionPacketTypeUnreliable || header->type == IHS_SessionPacketTypeUnreliableFrag) {
++            counts->data++;
++        } else {
++            counts->other++;
++        }
++    } else if (header->type == IHS_SessionPacketTypeReliable || header->type == IHS_SessionPacketTypeReliableFrag) {
++        counts->messages++;
++        if (header->retransmitCount > 0) counts->repeats++;
++    } else {
++        counts->other++;
++    }
++}
++
++void IHS_SessionGetPacketCounts(IHS_Session *session, IHS_SessionPacketCounts *counts) {
++    *counts = session->packetCounts;
++    counts->roundTrip = (uint32_t) IHS_RetransmissionRoundTrip(&session->retransmission);
++}
++
+ static void SessionRecvCallback(IHS_Base *base, const IHS_SocketAddress *address, IHS_Buffer *data) {
+     (void) address;
+     IHS_Session *session = (IHS_Session *) base;
+@@ -207,7 +236,9 @@
+ 
+     IHS_SessionChannelId channelId = packet.header.channelId;
+     IHS_SessionPacketType packetType = packet.header.type;
+-    if (packetType == IHS_SessionPacketTypeACK || packetType == IHS_SessionPacketTypeNACK) {
++    CountPacket(session, &packet.header);
++    /* A NACK says that the packet is missing, so its retransmission has to go on */
++    if (packetType == IHS_SessionPacketTypeACK) {
+         // Stop retransmission task
+         IHS_SessionCancelRetransmission(session, channelId, packet.header.packetId, packet.header.fragmentId);
+     }
+@@ -224,6 +255,9 @@
+ static void SessionInitialized(IHS_Base *base, void *context) {
+     (void) context;
+     IHS_Session *session = (IHS_Session *) base;
++    /* Without a timeout the worker sits in recvfrom until the host's next packet. Once the host
++     * is gone there is none, and an interrupted session would never end. */
++    IHS_UDPSocketSetRecvTimeout(base->socket, 100000);
+     session->sendThread = IHS_ThreadCreate(SessionSendWorker, "IHSSessSend", session);
+ 
+     if (session->callbacks.session && session->callbacks.session->initialized) {
+@@ -267,12 +301,14 @@
+         QueuedPacket *queued;
+         // Poll the first item in the queue
+         while ((queued = IHS_QueuePoll(session->sendQueue)) == NULL) {
+-            // Wait till someone add item into the queue
+-            IHS_CondWait(session->sendQueueCond, session->sendQueueMutex);
++            // Checked with the mutex held, right before waiting: IHS_SessionInterrupt signals
++            // under the same mutex, so its wake-up can't fall in between and be missed.
+             if (session->base.interrupted) {
+                 IHS_MutexUnlock(session->sendQueueMutex);
+                 return;
+             }
++            // Wait till someone add item into the queue
++            IHS_CondWait(session->sendQueueCond, session->sendQueueMutex);
+         }
+         IHS_MutexUnlock(session->sendQueueMutex);
+ 
+diff -ruN a/src/session/session_pri.h b/src/session/session_pri.h
+--- a/src/session/session_pri.h
++++ b/src/session/session_pri.h
+@@ -89,6 +89,7 @@
+     IHS_Timer *timers;
+     IHS_SessionRetransmission retransmission;
+     IHS_HIDManager *hidManager;
++    IHS_SessionPacketCounts packetCounts;
+     struct IHS_FrameStatsAggregator *frameStats;
+     struct {
+         const IHS_StreamSessionCallbacks *session;
+diff -ruN a/src/session/window.c b/src/session/window.c
+--- a/src/session/window.c
++++ b/src/session/window.c
+@@ -28,24 +28,30 @@
+ #include <stdlib.h>
+ #include <assert.h>
+ 
++/*
++ * Reorder buffer for one channel's packets.
++ *
++ * Packets are kept in a ring indexed by their distance from `headId`, the ID of the next
++ * packet to hand out. A frame is its head packet plus `fragmentId` continuation packets, and
++ * is handed out once all of them are there.
++ *
++ * On unreliable channels a packet may never arrive. The frame it belonged to then blocks the
++ * head, and IHS_SessionPacketsWindowDiscard drops such frames once packets sent well after
++ * the missing one have arrived, which shows it is lost rather than late.
++ *
++ * A frame that is merely still arriving is never dropped, however long it takes: the host
++ * paces large frames (keyframes above all) over many milliseconds.
++ */
+ struct IHS_SessionPacketsWindow {
+     IHS_SessionWindowItem *data;
+     uint16_t capacity;
+-    /*
+-     * [+][+][+][-]
+-     *       ^ head.pos = 2
+-     */
+-    struct {
+-        int pos;
+-    } head;
+-    /*
+-     * [+][+][+][-]
+-     *         ^ tail.pos = 2
+-     */
+-    struct {
+-        int pos;
+-        uint16_t id;
+-    } tail;
++    /* False until the first packet arrives and fixes where the sequence starts */
++    bool started;
++    /* Ring position and packet ID of the next packet to hand out */
++    uint16_t headPos;
++    uint16_t headId;
++    /* Number of ring slots from the head up to and including the newest packet */
++    uint16_t span;
+ };
+ 
+ static inline bool FrameItemIsHead(const IHS_SessionWindowItem *item);
+@@ -56,12 +62,41 @@
+ 
+ static inline void FrameItemRecycle(IHS_SessionWindowItem *item);
+ 
++static inline IHS_SessionWindowItem *ItemAt(const IHS_SessionPacketsWindow *window, uint16_t offset) {
++    return &window->data[(window->headPos + offset) % window->capacity];
++}
++
++/* Drops `count` slots at the head, whether or not they hold a packet. */
++static void DropHead(IHS_SessionPacketsWindow *window, uint16_t count) {
++    assert(count <= window->span);
++    for (uint16_t i = 0; i < count; i++) {
++        IHS_SessionWindowItem *item = ItemAt(window, i);
++        if (FrameItemIsUsed(item)) {
++            FrameItemRecycle(item);
++        }
++    }
++    window->headPos = (uint16_t) ((window->headPos + count) % window->capacity);
++    window->headId = (uint16_t) (window->headId + count);
++    window->span = (uint16_t) (window->span - count);
++}
++
++/* Number of packets of the frame at the head if all of them have arrived, otherwise 0. */
++static uint16_t HeadFrameLength(const IHS_SessionPacketsWindow *window) {
++    if (window->span == 0) return 0;
++    const IHS_SessionWindowItem *head = ItemAt(window, 0);
++    if (!FrameItemIsUsed(head) || !FrameItemIsHead(head)) return 0;
++    const uint32_t count = 1u + head->header.fragmentId;
++    if (count > window->span) return 0;
++    for (uint16_t i = 1; i < count; i++) {
++        if (!FrameItemIsUsed(ItemAt(window, i))) return 0;
++    }
++    return (uint16_t) count;
++}
++
+ IHS_SessionPacketsWindow *IHS_SessionPacketsWindowCreate(uint16_t capacity) {
+     IHS_SessionPacketsWindow *window = calloc(1, sizeof(IHS_SessionPacketsWindow));
+     window->capacity = capacity;
+     window->data = calloc(capacity, sizeof(IHS_SessionWindowItem));
+-    window->head.pos = 0;
+-    window->tail.pos = -1;
+     return window;
+ }
+ 
+@@ -77,116 +112,105 @@
+ }
+ 
+ bool IHS_SessionPacketsWindowAdd(IHS_SessionPacketsWindow *window, IHS_SessionPacket *packet) {
+-    /* Calculate distance of 2 items */
+-    int tailOffset = window->tail.pos < 0 ? 1 : (int16_t) (packet->header.packetId - window->tail.id);
+-    /* We already processed this packet, so ignore it */
+-    if (tailOffset < 0 && -tailOffset > IHS_SessionPacketsWindowSize(window)) {
+-        return true;
+-    }
+-    /* Not sure why but the offset is significantly larger than window capacity. Ignore it reset */
+-    if (tailOffset > window->capacity) {
++    if (!window->started) {
++        window->started = true;
++        window->headPos = 0;
++        window->headId = packet->header.packetId;
++        window->span = 0;
++    }
++    /* Packet IDs wrap at 16 bits, so the distance is taken as a signed 16 bit number */
++    const int offset = (int16_t) (packet->header.packetId - window->headId);
++    /* Already handed out, or given up on */
++    if (offset < 0) {
+         return true;
+     }
+-    /* Large offset means overflow, abort processing and hangup */
+-    if (tailOffset > (int) IHS_SessionPacketsWindowAvailable(window)) {
++    /* No room: the caller decides what to give up */
++    if (offset >= window->capacity) {
+         return false;
+     }
+-    const int writePos = (window->tail.pos + tailOffset + window->capacity) % window->capacity;
+-    IHS_SessionWindowItem *tailPkt = &window->data[writePos];
+-    /* Ignore if the slot is used */
+-    if (FrameItemIsUsed(tailPkt)) {
++    IHS_SessionWindowItem *item = ItemAt(window, (uint16_t) offset);
++    /* Duplicate */
++    if (FrameItemIsUsed(item)) {
+         return true;
+     }
+-    FrameItemUsePacket(tailPkt, packet);
+-
+-    /* Only do incremental update */
+-    if (tailOffset > 0) {
+-        window->tail.pos = writePos;
+-        window->tail.id = packet->header.packetId;
++    FrameItemUsePacket(item, packet);
++    if (offset + 1 > window->span) {
++        window->span = (uint16_t) (offset + 1);
+     }
+     return true;
+ }
+ 
+ bool IHS_SessionPacketsWindowPoll(IHS_SessionPacketsWindow *window, IHS_SessionFrame *frame) {
+-    uint16_t size = IHS_SessionPacketsWindowSize(window);
+-    if (size == 0) {
+-        return false;
+-    }
+-    assert(window->head.pos >= 0);
+-    IHS_SessionWindowItem *head = &window->data[window->head.pos % window->capacity];
+-
+-    /* Must start from packet head */
+-    if (!FrameItemIsHead(head)) {
+-        return false;
++    /* A continuation packet at the head has lost its frame's head packet (the sequence started
++     * mid-frame, or the head was discarded). On an unreliable channel it can never complete. */
++    while (window->span > 0) {
++        const IHS_SessionWindowItem *head = ItemAt(window, 0);
++        if (!FrameItemIsUsed(head) || head->header.type != IHS_SessionPacketTypeUnreliableFrag) break;
++        DropHead(window, 1);
+     }
+-
+-    /* Must have size enough for all fragments */
+-    int packetsCount = 1 + head->header.fragmentId;
+-    if (size < packetsCount) {
++    const uint16_t packetsCount = HeadFrameLength(window);
++    if (packetsCount == 0) {
+         return false;
+     }
+ 
+     size_t frameBodyLen = 0;
+-    for (int i = window->head.pos, j = window->head.pos + packetsCount; i < j; i++) {
+-        /* The array is sparse, must collect all fragments */
+-        const IHS_SessionWindowItem *item = &window->data[i % window->capacity];
+-        if (!FrameItemIsUsed(item)) {
+-            return false;
+-        }
+-        frameBodyLen += item->body.size;
++    for (uint16_t i = 0; i < packetsCount; i++) {
++        frameBodyLen += ItemAt(window, i)->body.size;
+     }
+-    frame->header = head->header;
++    frame->header = ItemAt(window, 0)->header;
+     IHS_BufferEnsureMaxSize(&frame->body, frameBodyLen);
+-
+-    for (int i = window->head.pos, j = window->head.pos + packetsCount; i < j; i++) {
+-        IHS_SessionWindowItem *item = &window->data[i % window->capacity];
+-        IHS_BufferAppend(&frame->body, &item->body);
+-
+-        /* This item is used, recycle it */
+-        FrameItemRecycle(item);
++    for (uint16_t i = 0; i < packetsCount; i++) {
++        IHS_BufferAppend(&frame->body, &ItemAt(window, i)->body);
+     }
+     assert(frame->body.size == frameBodyLen);
+-
+-    window->head.pos = window->head.pos + packetsCount;
+-    if (window->head.pos > window->capacity) {
+-        window->head.pos = window->head.pos % window->capacity;
+-    }
++    DropHead(window, packetsCount);
+     return true;
+ }
+ 
+ uint16_t IHS_SessionPacketsWindowDiscard(IHS_SessionPacketsWindow *window, uint32_t diff) {
+-    uint16_t size = IHS_SessionPacketsWindowSize(window);
+-    if (!size) return 0;
+-    IHS_SessionWindowItem *tailPkt = &window->data[window->tail.pos];
+-    if (tailPkt->header.sendTimestamp < diff) return 0;
+-    /* Should discard all frames older than discardBefore */
+-    uint32_t discardBefore = tailPkt->header.sendTimestamp - diff;
+-    /* Find reset valid index after discardBefore */
+-    int firstValid = -1;
+-    for (int i = window->head.pos, j = window->head.pos + size; i < j; i++) {
+-        const IHS_SessionWindowItem *item = &window->data[i % window->capacity];
+-        if (!FrameItemIsUsed(item) || !FrameItemIsHead(item)) {
+-            continue;
++    if (diff == 0) {
++        /* Give up on everything and start over from whatever packet comes next. This matters for
++         * an empty window too: after a long outage the next packet is further ahead than the
++         * window reaches, and without starting over none would ever fit again. */
++        const uint16_t dropped = window->span;
++        DropHead(window, window->span);
++        window->started = false;
++        return dropped;
++    }
++    if (window->span == 0) return 0;
++    uint16_t discarded = 0;
++    while (window->span > 0 && HeadFrameLength(window) == 0) {
++        /* The head frame is incomplete. Look for a hole: a missing packet with packets after it.
++         * The newest packet is always present (it defines the span), so a hole always has one. */
++        uint16_t hole = 0;
++        while (hole < window->span && FrameItemIsUsed(ItemAt(window, hole))) hole++;
++        if (hole >= window->span) {
++            /* Everything sent so far is here; the rest of the frame is still on its way */
++            break;
+         }
+-        if (item->header.sendTimestamp >= discardBefore) {
+-            firstValid = i;
++        uint16_t after = (uint16_t) (hole + 1);
++        while (after < window->span && !FrameItemIsUsed(ItemAt(window, after))) after++;
++        assert(after < window->span);
++        const uint32_t newest = ItemAt(window, (uint16_t) (window->span - 1))->header.sendTimestamp;
++        const uint32_t afterTime = ItemAt(window, after)->header.sendTimestamp;
++        /* Lost for certain if the host went quiet for a while between the packets around the
++         * hole: on a mostly idle stream the next packet may be a second away, and waiting for
++         * traffic after the hole would freeze the picture for that long. */
++        const bool quietGap = hole > 0 &&
++                              (uint32_t) (afterTime - ItemAt(window, (uint16_t) (hole - 1))->header.sendTimestamp) >= diff;
++        if (!quietGap && (uint32_t) (newest - afterTime) < diff) {
++            /* Overtaken only recently: the missing packet may just be late */
+             break;
+         }
+-    }
+-    if (firstValid < 0) return 0;
+-    uint16_t discarded = 0;
+-    for (int i = window->head.pos; i < firstValid; i++) {
+-        IHS_SessionWindowItem *item = &window->data[i % window->capacity];
+-        discarded++;
+-        if (!FrameItemIsUsed(item)) {
+-            continue;
++        /* Skip to the next frame head. Without one, nothing after the gap is usable yet. */
++        uint16_t next = 1;
++        while (next < window->span) {
++            const IHS_SessionWindowItem *item = ItemAt(window, next);
++            if (FrameItemIsUsed(item) && FrameItemIsHead(item)) break;
++            next++;
+         }
+-        /* This packet is used, recycle it */
+-        FrameItemRecycle(item);
+-    }
+-    window->head.pos = firstValid;
+-    if (window->head.pos > window->capacity) {
+-        window->head.pos = window->head.pos % window->capacity;
++        discarded = (uint16_t) (discarded + next);
++        DropHead(window, next);
+     }
+     return discarded;
+ }
+@@ -199,35 +223,16 @@
+     return window->capacity - IHS_SessionPacketsWindowSize(window);
+ }
+ 
++bool IHS_SessionPacketsWindowComplete(const IHS_SessionPacketsWindow *window, uint16_t *packetId) {
++    if (!window->started) return false;
++    uint16_t count = 0;
++    while (count < window->span && FrameItemIsUsed(ItemAt(window, count))) count++;
++    *packetId = (uint16_t) (window->headId + count - 1);
++    return true;
++}
++
+ uint16_t IHS_SessionPacketsWindowSize(const IHS_SessionPacketsWindow *window) {
+-    if (window->tail.pos < 0) {
+-        return 0;
+-    } else if (window->tail.pos + 1 >= window->head.pos) {
+-        /*
+-         * Head is before tail.pos, just calculate their distance
+-         *
+-         * |[+][+][+][+][+][-][-][-]| capacity = 8
+-         *  ^ head.pos = 0    ^ tail.pos = 4
+-         * distance = tail.pos + 1 - head.pos = 5
+-         *
+-         * |[-][-][-][-][-][-][-][-]| capacity = 8
+-         *                         ^ head.pos = 8, tail.pos = 7
+-         * distance = tail.pos + 1 - head.pos = 0
+-         */
+-        return window->tail.pos + 1 - window->head.pos;
+-    } else {
+-        /* Head is after tail.pos
+-         *
+-         * |[+][+][-][-][-][-][+][+]| capacity = 8
+-         *       ^ tail.pos = 1   ^ head.pos = 6
+-         * distance = capacity - head.pos + tail.pos + 1 = 4
+-         *
+-         * |[+][+][-][-][-][-][-][-]| capacity = 8
+-         *       ^ tail.pos = 1        ^ head.pos = 8
+-         * distance = capacity - head.pos + tail.pos + 1 = 2
+-         */
+-        return window->capacity - window->head.pos + window->tail.pos + 1;
+-    }
++    return window->span;
+ }
+ 
+ static inline bool FrameItemIsHead(const IHS_SessionWindowItem *item) {
+@@ -246,4 +251,4 @@
+ static inline void FrameItemRecycle(IHS_SessionWindowItem *item) {
+     IHS_BufferClear(&item->body, true);
+     memset(item, 0, sizeof(IHS_SessionWindowItem));
+-}
+\ No newline at end of file
++}
+diff -ruN a/src/session/window.h b/src/session/window.h
+--- a/src/session/window.h
++++ b/src/session/window.h
+@@ -56,6 +56,12 @@
+ 
+ uint16_t IHS_SessionPacketsWindowAvailable(const IHS_SessionPacketsWindow *window);
+ 
++/**
++ * The newest packet that arrived without any missing before it, whether or not it was handed out already.
++ * @return false if there is none yet
++ */
++bool IHS_SessionPacketsWindowComplete(const IHS_SessionPacketsWindow *window, uint16_t *packetId);
++
+ uint16_t IHS_SessionPacketsWindowSize(const IHS_SessionPacketsWindow *window);
+ 
+ bool IHS_SessionPacketsWindowHasFrame(const IHS_SessionPacketsWindow *window);
+diff -ruN a/tests/session/CMakeLists.txt b/tests/session/CMakeLists.txt
+--- a/tests/session/CMakeLists.txt
++++ b/tests/session/CMakeLists.txt
+@@ -15,4 +15,9 @@
+ 
+ ihs_add_test(frame_stats test_frame_stats.c)
+ 
+-add_subdirectory(video)
+\ No newline at end of file
++add_subdirectory(video)
++ihs_add_test(data_channel_nack test_data_channel_nack.c)
++target_link_libraries(ihstest_data_channel_nack PRIVATE ihs-test-session)
++
++ihs_add_test(stop_race test_stop_race.c)
++target_link_libraries(ihstest_stop_race PRIVATE ihs-test-session)
+diff -ruN a/tests/session/test_data_channel_nack.c b/tests/session/test_data_channel_nack.c
+--- a/tests/session/test_data_channel_nack.c
++++ b/tests/session/test_data_channel_nack.c
+@@ -0,0 +1,75 @@
++/* A host NACK on a data channel must be ignored, and a long outage must not wedge the channel. */
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "session/session_pri.h"
++#include "session/channels/ch_data.h"
++#include "session/channels/ch_data_audio.h"
++#include "ihs_queue.h"
++#include "ihs_buffer_ext.h"
++#include "protobuf/pb_utils.h"
++#include "test_session.h"
++
++typedef struct IHS_QueueItem { IHS_SessionPacket packet; bool retransmit; } Queued;
++
++static IHS_Session *session;
++
++static void Feed(IHS_SessionChannel *ch, IHS_SessionPacketType type, uint16_t id) {
++    IHS_SessionPacket p;
++    memset(&p, 0, sizeof(p));
++    p.header.type = type;
++    p.header.channelId = ch->id;
++    p.header.packetId = id;
++    p.header.sendTimestamp = id * 655;
++    IHS_SessionPacketBodyInitialize(&p.body, false);
++    IHS_BufferAppendUInt8(&p.body, 0xff);
++    ch->cls->received(ch, &p);
++    IHS_SessionPacketClear(&p, true);
++}
++
++static int TakeQueued(void) {
++    int n = 0;
++    IHS_QueueItem *item;
++    while ((item = IHS_QueuePoll(session->sendQueue)) != NULL) {
++        IHS_SessionPacketClear(&((Queued *) item)->packet, true);
++        IHS_QueueItemFree(item);
++        n++;
++    }
++    return n;
++}
++
++int main(int argc, char **argv) {
++    IHS_Init();
++    session = IHS_TestSessionCreate();
++    CStartAudioDataMsg m = CSTART_AUDIO_DATA_MSG__INIT;
++    m.channel = 4;
++    PROTOBUF_C_SET_VALUE(m, codec, k_EStreamAudioCodecOpus);
++    PROTOBUF_C_SET_VALUE(m, frequency, 48000);
++    PROTOBUF_C_SET_VALUE(m, channels, 2);
++    IHS_SessionChannel *ch = IHS_SessionChannelDataAudioCreate(session, &m);
++    assert(ch);
++    for (int i = 0; i < 20; i++) Feed(ch, IHS_SessionPacketTypeUnreliable, i);
++    usleep(200000);
++    TakeQueued();
++    if (argc < 2) {
++        for (int t = 0; t < IHS_SessionPacketTypeMax; t++) {
++            if (t == IHS_SessionPacketTypeUnreliable || t == IHS_SessionPacketTypeUnreliableFrag) continue;
++            Feed(ch, (IHS_SessionPacketType) t, 20);
++        }
++        puts("nack ignored");
++    }
++    /* 5 s of 10 ms audio lost, then the stream goes on */
++    for (int i = 520; i < 620; i++) { Feed(ch, IHS_SessionPacketTypeUnreliable, i); usleep(1000); }
++    int sent = TakeQueued();
++    printf("data-lost messages after a 5 s outage: %d\n", sent);
++    assert(sent == 1);
++    ch->cls->stopped(ch);
++    IHS_SessionChannelDestroy(ch);
++    TakeQueued();
++    IHS_SessionDestroy(session);
++    IHS_Quit();
++    puts("OK");
++    return 0;
++}
+diff -ruN a/tests/session/test_stop_race.c b/tests/session/test_stop_race.c
+--- a/tests/session/test_stop_race.c
++++ b/tests/session/test_stop_race.c
+@@ -0,0 +1,47 @@
++/* Stopping must never leave a worker waiting for a wake-up it already missed. */
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++#include "session/session_pri.h"
++#include "session/channels/ch_data_audio.h"
++#include "ihs_queue.h"
++#include "protobuf/pb_utils.h"
++#include "test_session.h"
++
++int main(int argc, char **argv) {
++    alarm(100);
++    setvbuf(stdout, NULL, _IONBF, 0);
++    IHS_Init();
++    const int which = argc > 1 ? atoi(argv[1]) : 0;
++    if (which != 2) {
++        IHS_Session *session = IHS_TestSessionCreate();
++        CStartAudioDataMsg m = CSTART_AUDIO_DATA_MSG__INIT;
++        m.channel = 4;
++        PROTOBUF_C_SET_VALUE(m, codec, k_EStreamAudioCodecOpus);
++        PROTOBUF_C_SET_VALUE(m, frequency, 48000);
++        PROTOBUF_C_SET_VALUE(m, channels, 2);
++        for (int i = 0; i < 20000; i++) {
++            IHS_SessionChannel *ch = IHS_SessionChannelDataAudioCreate(session, &m);
++            for (volatile int d = rand() % 60000; d > 0; d--) {}
++            ch->cls->stopped(ch);
++            IHS_SessionChannelDestroy(ch);
++        }
++        puts("data channel OK");
++        IHS_SessionDestroy(session);
++    }
++    if (which != 1) {
++        for (int i = 0; i < 300; i++) {
++            IHS_Session *session = IHS_TestSessionCreate();
++            IHS_SessionConnect(session);
++            for (volatile int d = rand() % 200000; d > 0; d--) {}
++            IHS_SessionInterrupt(session);
++            IHS_SessionThreadedJoin(session);
++            IHS_SessionDestroy(session);
++        }
++        puts("session OK");
++    }
++    IHS_Quit();
++    return 0;
++}
+diff -ruN a/tests/test_authorization.c b/tests/test_authorization.c
+--- a/tests/test_authorization.c
++++ b/tests/test_authorization.c
+@@ -0,0 +1,115 @@
++/*
++ *  _____  _   _  _____  _  _  _
++ * |_   _|| | | |/  ___|| |(_)| |     Steam
++ *   | |  | |_| |\ `--. | | _ | |__     In-Home
++ *   | |  |  _  | `--. \| || || '_ \      Streaming
++ *  _| |_ | | | |/\__/ /| || || |_) |       Library
++ *  \___/ \_| |_/\____/ |_||_||_.__/
++ *
++ * Copyright (c) 2026 Simone Caronni <https://github.com/scaronni>.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 3 of the License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "crypto.h"
++#include "endianness.h"
++#include "client/authorization_kx.h"
++
++/**
++ * Plays the host's side: unmask the device key with the PIN typed on the host, answer with our own masked key and
++ * the device ID encrypted with the shared secret.
++ */
++typedef struct FakeHost {
++    uint8_t secret[IHS_CRYPTO_SHA256_SIZE];
++    uint8_t authKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    uint8_t deviceToken[64];
++    size_t deviceTokenLen;
++} FakeHost;
++
++static void FakeHostRespond(FakeHost *host, const uint8_t deviceAuthKey[IHS_CRYPTO_X25519_KEY_SIZE],
++                            const char *pin, uint64_t deviceId) {
++    uint8_t pinHash[IHS_CRYPTO_SHA256_SIZE];
++    assert(IHS_CryptoSHA256((const uint8_t *) pin, strlen(pin), pinHash) == 0);
++
++    uint8_t devicePublicKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    for (size_t i = 0; i < sizeof(devicePublicKey); i++) {
++        devicePublicKey[i] = deviceAuthKey[i] ^ pinHash[i];
++    }
++    uint8_t privateKey[IHS_CRYPTO_X25519_KEY_SIZE], publicKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    assert(IHS_CryptoRandomBytes(privateKey, sizeof(privateKey)) == 0);
++    assert(IHS_CryptoX25519PublicKey(privateKey, publicKey) == 0);
++    assert(IHS_CryptoKeyExchange(privateKey, devicePublicKey, host->secret) == 0);
++    for (size_t i = 0; i < sizeof(publicKey); i++) {
++        host->authKey[i] = publicKey[i] ^ pinHash[i];
++    }
++
++    uint8_t id[8];
++    IHS_WriteUInt64LE(id, deviceId);
++    host->deviceTokenLen = sizeof(host->deviceToken);
++    assert(IHS_CryptoSymmetricEncrypt(id, sizeof(id), host->secret, sizeof(host->secret), host->deviceToken,
++                                      &host->deviceTokenLen) == 0);
++}
++
++static const uint64_t deviceId = 0x1122334455667788ull;
++
++static void test_key_exchange(void) {
++    IHS_AuthorizationKeyExchange kx;
++    assert(IHS_AuthorizationKeyExchangeInit(&kx, "4115"));
++    uint8_t authKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    IHS_AuthorizationKeyExchangeMaskedKey(&kx, authKey);
++    // Nobody without the PIN sees the plain public key.
++    assert(memcmp(authKey, kx.publicKey, sizeof(authKey)) != 0);
++
++    FakeHost host;
++    FakeHostRespond(&host, authKey, "4115", deviceId);
++    uint8_t secretKey[IHS_CRYPTO_SHA256_SIZE];
++    assert(IHS_AuthorizationKeyExchangeComplete(&kx, host.authKey, sizeof(host.authKey), host.deviceToken,
++                                                host.deviceTokenLen, deviceId, secretKey));
++    assert(memcmp(secretKey, host.secret, sizeof(secretKey)) == 0);
++
++    // Token for another device
++    assert(!IHS_AuthorizationKeyExchangeComplete(&kx, host.authKey, sizeof(host.authKey), host.deviceToken,
++                                                 host.deviceTokenLen, deviceId + 1, secretKey));
++    // Truncated key
++    assert(!IHS_AuthorizationKeyExchangeComplete(&kx, host.authKey, sizeof(host.authKey) - 1, host.deviceToken,
++                                                 host.deviceTokenLen, deviceId, secretKey));
++    IHS_AuthorizationKeyExchangeClear(&kx);
++}
++
++static void test_wrong_pin(void) {
++    IHS_AuthorizationKeyExchange kx;
++    assert(IHS_AuthorizationKeyExchangeInit(&kx, "4115"));
++    uint8_t authKey[IHS_CRYPTO_X25519_KEY_SIZE];
++    IHS_AuthorizationKeyExchangeMaskedKey(&kx, authKey);
++
++    // The user typed another PIN on the host: both sides unmask garbage and the secrets differ.
++    FakeHost host;
++    FakeHostRespond(&host, authKey, "4116", deviceId);
++    uint8_t secretKey[IHS_CRYPTO_SHA256_SIZE];
++    assert(!IHS_AuthorizationKeyExchangeComplete(&kx, host.authKey, sizeof(host.authKey), host.deviceToken,
++                                                 host.deviceTokenLen, deviceId, secretKey));
++    IHS_AuthorizationKeyExchangeClear(&kx);
++}
++
++int main(void) {
++    test_key_exchange();
++    test_wrong_pin();
++    printf("authorization tests OK\n");
++    return 0;
++}
+diff -ruN a/tests/test_crypto.c b/tests/test_crypto.c
+--- a/tests/test_crypto.c
++++ b/tests/test_crypto.c
+@@ -71,7 +71,62 @@
+     assert(IHS_CryptoSymmetricDecryptWithIV(buf, 7, iv, 16, key, 16, out, &outLen) != 0);
+ }
+ 
++static void test_sha256(void) {
++    static const uint8_t expected[IHS_CRYPTO_SHA256_SIZE] = {
++            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
++            0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
++    };
++    uint8_t digest[IHS_CRYPTO_SHA256_SIZE];
++    assert(IHS_CryptoSHA256((const uint8_t *) "abc", 3, digest) == 0);
++    assert(memcmp(digest, expected, sizeof(digest)) == 0);
++}
++
++// RFC 7748, section 6.1
++static const uint8_t alicePrivate[32] = {
++        0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2, 0x66, 0x45,
++        0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5, 0x1d, 0xb9, 0x2c, 0x2a,
++};
++static const uint8_t alicePublic[32] = {
++        0x85, 0x20, 0xf0, 0x09, 0x89, 0x30, 0xa7, 0x54, 0x74, 0x8b, 0x7d, 0xdc, 0xb4, 0x3e, 0xf7, 0x5a,
++        0x0d, 0xbf, 0x3a, 0x0d, 0x26, 0x38, 0x1a, 0xf4, 0xeb, 0xa4, 0xa9, 0x8e, 0xaa, 0x9b, 0x4e, 0x6a,
++};
++static const uint8_t bobPrivate[32] = {
++        0x5d, 0xab, 0x08, 0x7e, 0x62, 0x4a, 0x8a, 0x4b, 0x79, 0xe1, 0x7f, 0x8b, 0x83, 0x80, 0x0e, 0xe6,
++        0x6f, 0x3b, 0xb1, 0x29, 0x26, 0x18, 0xb6, 0xfd, 0x1c, 0x2f, 0x8b, 0x27, 0xff, 0x88, 0xe0, 0xeb,
++};
++static const uint8_t bobPublic[32] = {
++        0xde, 0x9e, 0xdb, 0x7d, 0x7b, 0x7d, 0xc1, 0xb4, 0xd3, 0x5b, 0x61, 0xc2, 0xec, 0xe4, 0x35, 0x37,
++        0x3f, 0x83, 0x43, 0xc8, 0x5b, 0x78, 0x67, 0x4d, 0xad, 0xfc, 0x7e, 0x14, 0x6f, 0x88, 0x2b, 0x4f,
++};
++static const uint8_t sharedSecret[32] = {
++        0x4a, 0x5d, 0x9d, 0x5b, 0xa4, 0xce, 0x2d, 0xe1, 0x72, 0x8e, 0x3b, 0xf4, 0x80, 0x35, 0x0f, 0x25,
++        0xe0, 0x7e, 0x21, 0xc9, 0x47, 0xd1, 0x9e, 0x33, 0x76, 0xf0, 0x9b, 0x3c, 0x1e, 0x16, 0x17, 0x42,
++};
++
++static void test_x25519(void) {
++    uint8_t pub[32];
++    assert(IHS_CryptoX25519PublicKey(alicePrivate, pub) == 0);
++    assert(memcmp(pub, alicePublic, sizeof(pub)) == 0);
++    assert(IHS_CryptoX25519PublicKey(bobPrivate, pub) == 0);
++    assert(memcmp(pub, bobPublic, sizeof(pub)) == 0);
++
++    // The key exchange is SHA-256 of the X25519 shared secret, and both sides agree on it.
++    uint8_t expected[IHS_CRYPTO_SHA256_SIZE];
++    assert(IHS_CryptoSHA256(sharedSecret, sizeof(sharedSecret), expected) == 0);
++    uint8_t aliceSecret[IHS_CRYPTO_SHA256_SIZE], bobSecret[IHS_CRYPTO_SHA256_SIZE];
++    assert(IHS_CryptoKeyExchange(alicePrivate, bobPublic, aliceSecret) == 0);
++    assert(IHS_CryptoKeyExchange(bobPrivate, alicePublic, bobSecret) == 0);
++    assert(memcmp(aliceSecret, expected, sizeof(expected)) == 0);
++    assert(memcmp(bobSecret, expected, sizeof(expected)) == 0);
++
++    // Low order point: the shared secret would be all zeros.
++    static const uint8_t zero[32] = {0};
++    assert(IHS_CryptoKeyExchange(alicePrivate, zero, aliceSecret) != 0);
++}
++
+ int main(void) {
++    test_sha256();
++    test_x25519();
+     test_round_trip();
+     test_decrypt_rejects_runt_inputs();
+     test_decrypt_with_iv_rejects_runt_inputs();

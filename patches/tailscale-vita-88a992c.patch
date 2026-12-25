@@ -1,0 +1,1583 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1c83f3c..dc7c295 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2148,6 +2148,16 @@ version = "0.1.0"
+ name = "vita-thread"
+ version = "0.1.0"
+ 
++[[package]]
++name = "vsl-tunnel"
++version = "0.1.0"
++dependencies = [
++ "netstack",
++ "qrcodegen",
++ "tailscale-vita",
++ "vita-log",
++]
++
+ [[package]]
+ name = "walkdir"
+ version = "2.5.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index f9279f5..138e28b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -18,6 +18,7 @@ members = [
+     "crates/tailscale-vita-demo",
+     "crates/tailscale-vita-daemon",
+     "crates/tailscale-vita-rt",
++    "crates/vsl-tunnel",
+ ]
+ # Phase-0 spikes are standalone crates with their own [patch.crates-io] and
+ # build profiles. Keep them out of the workspace so they remain reproducible
+diff --git a/crates/netstack/src/device.rs b/crates/netstack/src/device.rs
+index 4319281..8b5ba02 100644
+--- a/crates/netstack/src/device.rs
++++ b/crates/netstack/src/device.rs
+@@ -18,6 +18,7 @@ pub struct WgDevice {
+     rx: Arc<Mutex<VecDeque<Vec<u8>>>>,
+     tx: Arc<Mutex<VecDeque<Vec<u8>>>>,
+     mtu: usize,
++    pub(crate) udp: Option<Arc<crate::udp::UdpPorts>>,
+ }
+ 
+ impl WgDevice {
+@@ -26,7 +27,7 @@ impl WgDevice {
+         tx: Arc<Mutex<VecDeque<Vec<u8>>>>,
+         mtu: usize,
+     ) -> Self {
+-        Self { rx, tx, mtu }
++        Self { rx, tx, mtu, udp: None }
+     }
+ }
+ 
+@@ -81,8 +82,13 @@ impl Device for WgDevice {
+     }
+ 
+     fn receive(&mut self, _ts: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+-        let mut rx = self.rx.try_lock()?;
+-        let pkt = rx.pop_front()?;
++        let pkt = loop {
++            let pkt = self.rx.lock().pop_front()?;
++            match &self.udp {
++                Some(udp) if udp.accept(&pkt) => continue,
++                _ => break pkt,
++            }
++        };
+         Some((WgRxToken { buf: pkt }, WgTxToken { tx: &self.tx }))
+     }
+ 
+diff --git a/crates/netstack/src/lib.rs b/crates/netstack/src/lib.rs
+index 93ced6c..d1e207b 100644
+--- a/crates/netstack/src/lib.rs
++++ b/crates/netstack/src/lib.rs
+@@ -36,6 +36,7 @@ mod handle;
+ mod poll;
+ pub mod tcp;
+ pub mod tcp_listener;
++pub mod udp;
+ 
+ pub use error::NetstackError;
+ pub use smoltcp::wire::Ipv4Cidr as Ipv4CidrRe;
+@@ -88,6 +89,8 @@ pub struct StackInner {
+     /// lost EPSV 229 replies hanging clients 30s, burst-lost data never
+     /// resent). Host tests never caught it: loopback never drops frames.
+     pub(crate) epoch: StdInstant,
++    pub(crate) udp: Arc<udp::UdpPorts>,
++    pub(crate) tun_tx: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
+ }
+ 
+ impl StackInner {
+@@ -134,6 +137,8 @@ impl Stack {
+             Arc::clone(&engine.tun_tx),
+             cfg.mtu,
+         );
++        let udp = Arc::new(udp::UdpPorts::default());
++        device.udp = Some(Arc::clone(&udp));
+ 
+         let epoch = StdInstant::now();
+         let config = Config::new(HardwareAddress::Ip);
+@@ -151,6 +156,8 @@ impl Stack {
+             wake: Arc::clone(&engine.rx_notify),
+             shutdown: Arc::new(AtomicBool::new(false)),
+             epoch,
++            udp,
++            tun_tx: Arc::clone(&engine.tun_tx),
+         });
+ 
+         let inner_for_thread = Arc::clone(&inner);
+@@ -195,6 +202,7 @@ impl Stack {
+     /// synthesis (we verified in source: `iface/interface/ipv4.rs`
+     /// lines 337–351). No explicit ICMP socket needed.
+     pub fn set_local_addrs(&self, addrs: Vec<Ipv4Cidr>) {
++        *self.inner.udp.local_ip.lock() = addrs.first().map(|c| c.address());
+         let mut iface = self.inner.iface.lock();
+         iface.update_ip_addrs(|store| {
+             store.clear();
+diff --git a/crates/netstack/src/udp.rs b/crates/netstack/src/udp.rs
+new file mode 100644
+index 0000000..0b340fe
+--- /dev/null
++++ b/crates/netstack/src/udp.rs
+@@ -0,0 +1,306 @@
++//! Minimal UDP datapath next to smoltcp: bound ports get their datagrams straight from the
++//! decrypted packet queue. Streaming needs low latency and IPv4 fragments (hosts send datagrams
++//! larger than the tunnel MTU), and no socket-set locking per packet.
++
++use std::collections::{HashMap, VecDeque};
++use std::net::Ipv4Addr;
++use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use vita_sync::{Condvar, Mutex};
++
++use crate::StackHandle;
++
++const QUEUE_CAP: usize = 1024;
++const MTU: usize = 1280;
++const IP_HEADER: usize = 20;
++const UDP_HEADER: usize = 8;
++const MAX_DATAGRAM: usize = 4096;
++const REASSEMBLY_CAP: usize = 64;
++const REASSEMBLY_TTL: Duration = Duration::from_secs(2);
++
++type Datagram = (Ipv4Addr, u16, Vec<u8>);
++
++#[derive(Default)]
++struct PortQueue {
++    items: Mutex<VecDeque<Datagram>>,
++    cv: Condvar,
++    closed: AtomicBool,
++}
++
++struct Partial {
++    since: Instant,
++    parts: Vec<(usize, Vec<u8>)>,
++    total: Option<usize>,
++}
++
++#[derive(Default)]
++pub(crate) struct UdpPorts {
++    ports: Mutex<HashMap<u16, Arc<PortQueue>>>,
++    partials: Mutex<HashMap<([u8; 8], u16), Partial>>,
++    next_port: AtomicU16,
++    next_id: AtomicU16,
++    pub(crate) local_ip: Mutex<Option<Ipv4Addr>>,
++}
++
++fn sum(mut acc: u32, data: &[u8]) -> u32 {
++    let mut it = data.chunks_exact(2);
++    for c in &mut it {
++        acc += u32::from(u16::from_be_bytes([c[0], c[1]]));
++    }
++    if let [b] = it.remainder() {
++        acc += u32::from(*b) << 8;
++    }
++    acc
++}
++
++fn fold(mut acc: u32) -> u16 {
++    while acc >> 16 != 0 {
++        acc = (acc & 0xffff) + (acc >> 16);
++    }
++    !(acc as u16)
++}
++
++impl UdpPorts {
++    /// Take `pkt` if it belongs to a bound port (or is a fragment that may). Returns false to
++    /// leave it to smoltcp.
++    pub(crate) fn accept(&self, pkt: &[u8]) -> bool {
++        if pkt.len() < IP_HEADER || pkt[0] >> 4 != 4 || pkt[9] != 17 {
++            return false;
++        }
++        let ihl = usize::from(pkt[0] & 15) * 4;
++        let len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
++        if ihl < IP_HEADER || len < ihl || len > pkt.len() {
++            return false;
++        }
++        let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
++        let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
++        let body = &pkt[ihl..len];
++        if frag & 0x3fff == 0 {
++            return self.deliver(src, body);
++        }
++        if let Some(whole) = self.reassemble(pkt, frag, body) {
++            self.deliver(src, &whole);
++        }
++        true
++    }
++
++    fn reassemble(&self, pkt: &[u8], frag: u16, body: &[u8]) -> Option<Vec<u8>> {
++        let offset = usize::from(frag & 0x1fff) * 8;
++        let more = frag & 0x2000 != 0;
++        if offset + body.len() > MAX_DATAGRAM {
++            return None;
++        }
++        let mut addrs = [0u8; 8];
++        addrs.copy_from_slice(&pkt[12..20]);
++        let key = (addrs, u16::from_be_bytes([pkt[4], pkt[5]]));
++        let now = Instant::now();
++        let mut partials = self.partials.lock();
++        if !partials.contains_key(&key) && partials.len() >= REASSEMBLY_CAP {
++            partials.retain(|_, p| now.duration_since(p.since) < REASSEMBLY_TTL);
++            if partials.len() >= REASSEMBLY_CAP {
++                partials.clear();
++            }
++        }
++        let p = partials.entry(key).or_insert_with(|| Partial {
++            since: now,
++            parts: Vec::new(),
++            total: None,
++        });
++        if now.duration_since(p.since) >= REASSEMBLY_TTL {
++            // The 16-bit ID wrapped around to a stale entry
++            *p = Partial { since: now, parts: Vec::new(), total: None };
++        }
++        if !more {
++            p.total = Some(offset + body.len());
++        }
++        if !p.parts.iter().any(|(o, _)| *o == offset) {
++            p.parts.push((offset, body.to_vec()));
++        }
++        let total = p.total?;
++        p.parts.sort_by_key(|(o, _)| *o);
++        let mut end = 0;
++        for (o, b) in &p.parts {
++            if *o != end {
++                return None;
++            }
++            end += b.len();
++        }
++        if end != total {
++            return None;
++        }
++        let parts = partials.remove(&key)?.parts;
++        Some(parts.into_iter().flat_map(|(_, b)| b).collect())
++    }
++
++    fn deliver(&self, src: Ipv4Addr, udp: &[u8]) -> bool {
++        if udp.len() < UDP_HEADER {
++            return false;
++        }
++        let be = |i: usize| u16::from_be_bytes([udp[i], udp[i + 1]]);
++        let Some(q) = self.ports.lock().get(&be(2)).cloned() else {
++            return false;
++        };
++        let len = usize::from(be(4));
++        if len < UDP_HEADER || len > udp.len() {
++            return true;
++        }
++        // No checksum check: WireGuard has authenticated every byte already
++        let mut items = q.items.lock();
++        if items.len() >= QUEUE_CAP {
++            items.pop_front();
++        }
++        items.push_back((src, be(0), udp[UDP_HEADER..len].to_vec()));
++        drop(items);
++        q.cv.notify_one();
++        true
++    }
++}
++
++/// A UDP port on the tailnet address.
++pub struct UdpPort {
++    stack: StackHandle,
++    port: u16,
++    queue: Arc<PortQueue>,
++}
++
++impl UdpPort {
++    /// Bind `port`, or a free one if it is 0. Returns None if it is taken.
++    pub fn bind(stack: &StackHandle, port: u16) -> Option<Self> {
++        let udp = &stack.inner.udp;
++        let mut ports = udp.ports.lock();
++        let port = if port != 0 {
++            port
++        } else {
++            (0..16384)
++                .map(|_| 49152 + (udp.next_port.fetch_add(1, Ordering::Relaxed) % 16384))
++                .find(|p| !ports.contains_key(p))?
++        };
++        if ports.contains_key(&port) {
++            return None;
++        }
++        let queue = Arc::new(PortQueue::default());
++        ports.insert(port, Arc::clone(&queue));
++        drop(ports);
++        Some(Self { stack: stack.clone(), port, queue })
++    }
++
++    pub fn port(&self) -> u16 {
++        self.port
++    }
++
++    /// Whether the stack this port belongs to has shut down.
++    pub fn is_dead(&self) -> bool {
++        self.stack.inner.shutdown.load(Ordering::Relaxed)
++    }
++
++    pub fn send_to(&self, dst: Ipv4Addr, dst_port: u16, data: &[u8]) -> bool {
++        let udp = &self.stack.inner.udp;
++        let Some(src) = *udp.local_ip.lock() else {
++            return false;
++        };
++        let len = UDP_HEADER + data.len();
++        if len > MAX_DATAGRAM {
++            return false;
++        }
++        let mut dgram = Vec::with_capacity(len);
++        dgram.extend_from_slice(&self.port.to_be_bytes());
++        dgram.extend_from_slice(&dst_port.to_be_bytes());
++        dgram.extend_from_slice(&(len as u16).to_be_bytes());
++        dgram.extend_from_slice(&[0, 0]);
++        dgram.extend_from_slice(data);
++        let pseudo = sum(sum(17 + len as u32, &src.octets()), &dst.octets());
++        let check = match fold(sum(pseudo, &dgram)) {
++            0 => 0xffff,
++            c => c,
++        };
++        dgram[6..8].copy_from_slice(&check.to_be_bytes());
++
++        let id = udp.next_id.fetch_add(1, Ordering::Relaxed);
++        let step = (MTU - IP_HEADER) & !7;
++        let mut packets = Vec::with_capacity(1);
++        let mut offset = 0;
++        while offset < len {
++            let end = (offset + step).min(len);
++            let flags = (offset / 8) as u16 | if end < len { 0x2000 } else { 0 };
++            let mut p = Vec::with_capacity(IP_HEADER + end - offset);
++            p.extend_from_slice(&[0x45, 0]);
++            p.extend_from_slice(&((IP_HEADER + end - offset) as u16).to_be_bytes());
++            p.extend_from_slice(&id.to_be_bytes());
++            p.extend_from_slice(&flags.to_be_bytes());
++            p.extend_from_slice(&[64, 17, 0, 0]);
++            p.extend_from_slice(&src.octets());
++            p.extend_from_slice(&dst.octets());
++            let c = fold(sum(0, &p));
++            p[10..12].copy_from_slice(&c.to_be_bytes());
++            p.extend_from_slice(&dgram[offset..end]);
++            packets.push(p);
++            offset = end;
++        }
++        self.stack.inner.tun_tx.lock().extend(packets);
++        true
++    }
++
++    /// Wait up to `timeout` for a datagram.
++    pub fn recv_from(&self, timeout: Duration) -> Option<Datagram> {
++        let mut items = self.queue.items.lock();
++        if let Some(d) = items.pop_front() {
++            return Some(d);
++        }
++        if timeout.is_zero() || self.queue.closed.load(Ordering::Relaxed) {
++            return None;
++        }
++        let (mut items, _) = self.queue.cv.wait_timeout(items, timeout);
++        items.pop_front()
++    }
++}
++
++impl Drop for UdpPort {
++    fn drop(&mut self) {
++        self.stack.inner.udp.ports.lock().remove(&self.port);
++        self.queue.closed.store(true, Ordering::Relaxed);
++        self.queue.cv.notify_all();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn fragment(id: u16, offset: usize, more: bool, body: &[u8]) -> Vec<u8> {
++        let mut p = vec![0x45, 0];
++        p.extend_from_slice(&((20 + body.len()) as u16).to_be_bytes());
++        p.extend_from_slice(&id.to_be_bytes());
++        p.extend_from_slice(&((offset / 8) as u16 | if more { 0x2000 } else { 0 }).to_be_bytes());
++        p.extend_from_slice(&[64, 17, 0, 0, 100, 64, 0, 2, 100, 64, 0, 1]);
++        p.extend_from_slice(body);
++        p
++    }
++
++    #[test]
++    fn reassembles_out_of_order_and_ignores_duplicates() {
++        let u = UdpPorts::default();
++        let q = Arc::new(PortQueue::default());
++        u.ports.lock().insert(7, Arc::clone(&q));
++        let mut d = vec![0, 9, 0, 7];
++        d.extend_from_slice(&1408u16.to_be_bytes());
++        d.extend_from_slice(&[0, 0]);
++        d.extend((0..1400).map(|i| i as u8));
++        assert!(u.accept(&fragment(1, 1256, false, &d[1256..])));
++        assert!(u.accept(&fragment(1, 1256, false, &d[1256..])));
++        assert!(q.items.lock().is_empty());
++        assert!(u.accept(&fragment(1, 0, true, &d[..1256])));
++        let (src, port, data) = q.items.lock().pop_front().unwrap();
++        assert_eq!((src, port), (Ipv4Addr::new(100, 64, 0, 2), 9));
++        assert_eq!(data, d[8..]);
++        assert!(u.partials.lock().is_empty());
++    }
++
++    #[test]
++    fn other_traffic_is_left_alone() {
++        let u = UdpPorts::default();
++        assert!(!u.accept(&fragment(1, 0, false, &[0, 1, 0, 2, 0, 8, 0, 0])));
++        assert!(!u.accept(&[0x45; 10]));
++    }
++}
+diff --git a/crates/tailscale-vita/src/lib.rs b/crates/tailscale-vita/src/lib.rs
+index 246cf6f..955591a 100644
+--- a/crates/tailscale-vita/src/lib.rs
++++ b/crates/tailscale-vita/src/lib.rs
+@@ -36,6 +36,6 @@ pub use error::{ConfigError, RuntimeError};
+ pub use lifecycle::{FatalKind, LifecycleTracker, OnlineState};
+ pub use localapi::LocalApiServer;
+ pub use runtime::{
+-    run_supervised, wg_selftest_line, ControlHandle, ControlSignal, LoopExit, RunStats, Runtime,
++    current_snapshot, run_supervised, wg_selftest_line, ControlHandle, ControlSignal, LoopExit, RunStats, Runtime,
+ };
+ pub use snapshot::{AclSummary, AllowedIpView, PeerView, RuntimeSnapshot};
+diff --git a/crates/tailscale-vita/src/runtime.rs b/crates/tailscale-vita/src/runtime.rs
+index d9cd103..a3578b1 100644
+--- a/crates/tailscale-vita/src/runtime.rs
++++ b/crates/tailscale-vita/src/runtime.rs
+@@ -53,6 +53,16 @@ use crate::snapshot::{
+     node_key_hex, now_unix, AclSummary, AllowedIpView, PeerView, RuntimeSnapshot,
+ };
+ 
++static CURRENT_SNAPSHOT: RwLock<Option<Arc<RwLock<RuntimeSnapshot>>>> = RwLock::new(None);
++
++/// The snapshot of the runtime that came up last. Available while `up` is still waiting for a
++/// login, when there is no `Runtime` to ask yet.
++pub fn current_snapshot() -> Option<RuntimeSnapshot> {
++    let current = CURRENT_SNAPSHOT.read().clone()?;
++    let snapshot = current.read().clone();
++    Some(snapshot)
++}
++
+ pub struct Runtime {
+     config: Config,
+     state_dir: PathBuf,
+@@ -272,7 +282,7 @@ impl Runtime {
+         // the interactive-login snapshot are spun up ahead of login. The
+         // bound port goes into our MapRequest.Endpoints advertisement.
+         let (non_disco_tx, non_disco_rx) = unbounded();
+-        let disco_priv = DiscoPrivateKey::from_bytes(ks.disco_priv.0);
++        let disco_priv = ks.disco_priv.0;
+         let our_node_pub_disco = NodePublicKey::from(ks.node_pub.0);
+         let (magic_socket, magic_ctl) =
+             bind_magicsock(disco_priv, our_node_pub_disco, non_disco_tx)?;
+@@ -310,6 +320,7 @@ impl Runtime {
+             config.hostname.clone(),
+             magic_local,
+         )));
++        *CURRENT_SNAPSHOT.write() = Some(Arc::clone(&snapshot));
+         let lifecycle = Mutex::new(LifecycleTracker::new());
+ 
+         // M14: spawn LocalAPI server if configured. Bind failure is
+@@ -1031,6 +1042,57 @@ impl Runtime {
+                         derp_map_set = true;
+                     }
+ 
++                    if !local_addrs_set && !snap.our_addrs.is_empty() {
++                        let local_cidrs: Vec<SmolIpv4Cidr> = snap
++                            .our_addrs
++                            .iter()
++                            .map(|a| SmolIpv4Cidr::new(a.addr, a.prefix))
++                            .collect();
++                        info!(
++                            addrs = ?local_cidrs,
++                            "netstack.local_addrs.from_mapresponse"
++                        );
++                        stack.set_local_addrs(local_cidrs);
++                        // M16: publish the tailnet IP for the ts-ftp service's
++                        // PASV replies (first IPv4 addr; same one smoltcp uses).
++                        *self.tailnet_ip.lock() = snap.our_addrs.first().map(|a| a.addr);
++                        local_addrs_set = true;
++                    }
++
++                    push_delta_to_engine(&self.engine, &snap, self.derp_ctl.home_region());
++                    if !warned_no_filter && snap.packet_filter.is_none() && snap.peer_count > 0 {
++                        warn!(
++                            peers = snap.peer_count,
++                            "control.map.packet_filter.absent — engine is deny-by-default, \
++                             all inbound tailnet traffic is dropped until a PacketFilter arrives"
++                        );
++                        warned_no_filter = true;
++                    }
++                    push_delta_to_magicsock(&self.magic_ctl, &snap);
++                    update_peer_regions(&mut peer_regions, &snap, self.derp_ctl.home_region());
++                    // M14: republish the LocalAPI-readable snapshot.
++                    // `map` is still in scope as `&mut MapClient` from
++                    // the next_event() result; netmap() is &self.
++                    let (lifecycle, fatal_reason) = {
++                        let lt = self.lifecycle.lock();
++                        (lt.state(), lt.fatal_reason().map(str::to_owned))
++                    };
++                    publish_snapshot(
++                        &self.snapshot,
++                        started_at_unix,
++                        &self.config.hostname,
++                        map.netmap(),
++                        &self.magic_ctl,
++                        self.derp_ctl.home_region(),
++                        self.derp_ctl.alive_regions(),
++                        public_endpoint,
++                        lifecycle,
++                        fatal_reason,
++                    );
++                    last_snapshot_publish_at = Instant::now();
++
++                    // Comes after publishing: with UDP blocked the probes take a long time to give
++                    // up, and the tunnel already works through a relay by now.
+                     // Fire the NetInfo lite MapRequest once, after the
+                     // DERP map is loaded. M14M-Phase11 found that the
+                     // server's persistent-state write path (DiscoKey,
+@@ -1130,54 +1192,6 @@ impl Runtime {
+                         }
+                     }
+ 
+-                    if !local_addrs_set && !snap.our_addrs.is_empty() {
+-                        let local_cidrs: Vec<SmolIpv4Cidr> = snap
+-                            .our_addrs
+-                            .iter()
+-                            .map(|a| SmolIpv4Cidr::new(a.addr, a.prefix))
+-                            .collect();
+-                        info!(
+-                            addrs = ?local_cidrs,
+-                            "netstack.local_addrs.from_mapresponse"
+-                        );
+-                        stack.set_local_addrs(local_cidrs);
+-                        // M16: publish the tailnet IP for the ts-ftp service's
+-                        // PASV replies (first IPv4 addr; same one smoltcp uses).
+-                        *self.tailnet_ip.lock() = snap.our_addrs.first().map(|a| a.addr);
+-                        local_addrs_set = true;
+-                    }
+-
+-                    push_delta_to_engine(&self.engine, &snap, self.derp_ctl.home_region());
+-                    if !warned_no_filter && snap.packet_filter.is_none() && snap.peer_count > 0 {
+-                        warn!(
+-                            peers = snap.peer_count,
+-                            "control.map.packet_filter.absent — engine is deny-by-default, \
+-                             all inbound tailnet traffic is dropped until a PacketFilter arrives"
+-                        );
+-                        warned_no_filter = true;
+-                    }
+-                    push_delta_to_magicsock(&self.magic_ctl, &snap);
+-                    update_peer_regions(&mut peer_regions, &snap, self.derp_ctl.home_region());
+-                    // M14: republish the LocalAPI-readable snapshot.
+-                    // `map` is still in scope as `&mut MapClient` from
+-                    // the next_event() result; netmap() is &self.
+-                    let (lifecycle, fatal_reason) = {
+-                        let lt = self.lifecycle.lock();
+-                        (lt.state(), lt.fatal_reason().map(str::to_owned))
+-                    };
+-                    publish_snapshot(
+-                        &self.snapshot,
+-                        started_at_unix,
+-                        &self.config.hostname,
+-                        map.netmap(),
+-                        &self.magic_ctl,
+-                        self.derp_ctl.home_region(),
+-                        self.derp_ctl.alive_regions(),
+-                        public_endpoint,
+-                        lifecycle,
+-                        fatal_reason,
+-                    );
+-                    last_snapshot_publish_at = Instant::now();
+ 
+                     // M15-B: one-shot ACL-posture warning on the
+                     // first MapResponse. If the server returned no
+@@ -2620,33 +2634,25 @@ fn push_delta_to_magicsock(magic: &MagicSocketCtl, snap: &ts_control::NetMapSnap
+ /// first; on failure (port taken, sceNet rejection) falls back to
+ /// ephemeral (0.0.0.0:0).
+ fn bind_magicsock(
+-    disco_priv: DiscoPrivateKey,
++    disco_priv: [u8; 32],
+     our_node_pub: NodePublicKey,
+     non_disco_tx: vita_chan::Sender<ts_magicsock::NonDiscoPacket>,
+ ) -> Result<(MagicSocket, MagicSocketCtl), RuntimeError> {
+-    let primary: SocketAddr = (IpAddr::from([0, 0, 0, 0]), MAGICSOCK_PORT).into();
+-    match MagicSocket::bind(primary, disco_priv, our_node_pub, non_disco_tx.clone()) {
+-        Ok(p) => Ok(p),
+-        Err(e) => {
+-            warn!(error = %e, port = MAGICSOCK_PORT, "magicsock.bind.primary_failed; trying ephemeral");
+-            let fallback: SocketAddr = (IpAddr::from([0, 0, 0, 0]), 0).into();
+-            // Re-derive disco_priv from a fresh copy of the key bytes
+-            // (the previous one was moved into the failed bind call).
+-            // Avoid persisting a separate priv copy by reading it back
+-            // from the disco-pub-derived secret — but DiscoPrivateKey
+-            // doesn't support that. Workaround: clone via from_bytes()
+-            // BEFORE the first bind. See caller.
+-            //
+-            // Since bind_magicsock takes `disco_priv` by value and we
+-            // already consumed it, the caller must have given us a
+-            // unique copy if they want fallback. Phase 2 keeps it
+-            // simple and propagates the original error.
+-            let _ = fallback;
+-            Err(RuntimeError::Internal(format!(
+-                "magicsock bind failed on {primary}: {e}"
+-            )))
++    // Port 0 lets the system pick: the usual one can be taken, or refused outright (the Vita
++    // returns EACCES to apps without extended permissions).
++    let mut failure = String::new();
++    for port in [MAGICSOCK_PORT, 0] {
++        let addr: SocketAddr = (IpAddr::from([0, 0, 0, 0]), port).into();
++        let disco_priv = DiscoPrivateKey::from_bytes(disco_priv);
++        match MagicSocket::bind(addr, disco_priv, our_node_pub, non_disco_tx.clone()) {
++            Ok(p) => return Ok(p),
++            Err(e) => {
++                warn!(error = %e, port, "magicsock.bind.failed");
++                failure.push_str(&format!(" port {port}: {e};"));
++            }
+         }
+     }
++    Err(RuntimeError::Internal(format!("can't open a UDP port:{failure}")))
+ }
+ 
+ /// Generate a 32-hex-char `BackendLogID` for the lifetime of this
+diff --git a/crates/ts-control/src/netmap.rs b/crates/ts-control/src/netmap.rs
+index da38ab1..aac832a 100644
+--- a/crates/ts-control/src/netmap.rs
++++ b/crates/ts-control/src/netmap.rs
+@@ -109,6 +109,8 @@ pub struct UserProfile {
+ pub struct NetMap {
+     pub our_addrs: Vec<AllowedIp>,
+     pub packet_filter: Option<PacketFilter>,
++    /// The named lists `packet_filter` is made of
++    filter_parts: std::collections::BTreeMap<String, Vec<FilterRule>>,
+     /// M15-B: tags the server has assigned to our node, computed from
+     /// the auth-key + tailnet ACL policy. Empty when the auth-key
+     /// wasn't tagged — runtime emits a warning on first MapResponse
+@@ -245,20 +247,39 @@ impl NetMap {
+             delta.derp_map_changed = true;
+         }
+ 
+-        match &resp.packet_filter {
+-            PacketFilterWire::Missing => {}
+-            PacketFilterWire::Rules(rules) => {
+-                let next =
+-                    PacketFilter::Rules(rules.iter().filter_map(filter_rule_from_wire).collect());
+-                if self.packet_filter.as_ref() != Some(&next) {
+-                    let rule_count = match &next {
+-                        PacketFilter::Rules(rules) => rules.len(),
+-                    };
+-                    info!(rule_count, "control.map.packet_filter.set");
+-                    self.packet_filter = Some(next);
+-                    delta.packet_filter_changed = true;
++        // The old single list is the entry named "base" of the new form
++        let mut filters_received = false;
++        if let PacketFilterWire::Rules(rules) = &resp.packet_filter {
++            self.filter_parts.insert("base".into(), rules.iter().filter_map(filter_rule_from_wire).collect());
++            filters_received = true;
++        }
++        if let Some(parts) = &resp.packet_filters {
++            if matches!(parts.get("*"), Some(None)) {
++                self.filter_parts.clear();
++            }
++            for (name, rules) in parts {
++                match rules {
++                    Some(rules) => {
++                        self.filter_parts
++                            .insert(name.clone(), rules.iter().filter_map(filter_rule_from_wire).collect());
++                    }
++                    None => {
++                        self.filter_parts.remove(name);
++                    }
+                 }
+             }
++            filters_received = true;
++        }
++        if filters_received {
++            let next = PacketFilter::Rules(self.filter_parts.values().flatten().cloned().collect());
++            if self.packet_filter.as_ref() != Some(&next) {
++                let rule_count = match &next {
++                    PacketFilter::Rules(rules) => rules.len(),
++                };
++                info!(rule_count, "control.map.packet_filter.set");
++                self.packet_filter = Some(next);
++                delta.packet_filter_changed = true;
++            }
+         }
+ 
+         if let Some(peers) = &resp.peers {
+@@ -1036,6 +1057,25 @@ mod tests {
+         assert!(matches!(nm.packet_filter, Some(PacketFilter::Rules(_))));
+     }
+ 
++    #[test]
++    fn named_packet_filters_add_up_and_can_be_removed() {
++        let mut nm = NetMap::default();
++        let mut apply = |json: &str| {
++            let wire: MapResponseWire = serde_json::from_str(json).unwrap();
++            nm.apply(&wire);
++            match &nm.packet_filter {
++                Some(PacketFilter::Rules(r)) => r.len(),
++                None => usize::MAX,
++            }
++        };
++        const RULE: &str = r#"[{"SrcIPs":["*"],"DstPorts":[{"IP":"*","Ports":{"First":0,"Last":65535}}]}]"#;
++        assert_eq!(apply(&format!(r#"{{"PacketFilters":{{"base":{RULE}}}}}"#)), 1);
++        assert_eq!(apply(&format!(r#"{{"PacketFilters":{{"extra":{RULE}}}}}"#)), 2);
++        assert_eq!(apply(r#"{"PacketFilters":{"extra":null}}"#), 1);
++        assert_eq!(apply(&format!(r#"{{"PacketFilters":{{"*":null,"new":{RULE}}}}}"#)), 1);
++        assert_eq!(apply("{}"), 1);
++    }
++
+     #[test]
+     fn packet_filter_null_means_unchanged() {
+         let mut nm = NetMap::default();
+diff --git a/crates/ts-control/src/types.rs b/crates/ts-control/src/types.rs
+index 7cee330..0e8a376 100644
+--- a/crates/ts-control/src/types.rs
++++ b/crates/ts-control/src/types.rs
+@@ -375,6 +375,11 @@ pub(crate) struct MapResponseWire {
+         deserialize_with = "deserialize_packet_filter"
+     )]
+     pub packet_filter: PacketFilterWire,
++
++    /// Newer, incremental form: named rule lists that together are the filter. `None` for a name
++    /// deletes it, and the name `*` with `None` deletes everything first.
++    #[serde(rename = "PacketFilters", default)]
++    pub packet_filters: Option<std::collections::BTreeMap<String, Option<Vec<FilterRuleWire>>>>,
+     // DNSConfig, ClientVersion, etc. are parsed-and-dropped by serde.
+ }
+ 
+diff --git a/crates/ts-derp/src/conn.rs b/crates/ts-derp/src/conn.rs
+index 539757d..b4e321b 100644
+--- a/crates/ts-derp/src/conn.rs
++++ b/crates/ts-derp/src/conn.rs
+@@ -32,7 +32,7 @@ use crate::frame::{
+     write_pong, write_send_packet, FrameType,
+ };
+ use crate::handshake::{dial_and_handshake, DerpTls};
+-use crate::magic::{KEEPALIVE_DEADLINE, READ_TICK};
++use crate::magic::{DATA_WINDOW, KEEPALIVE_DEADLINE, READ_TICK, READ_TICK_ACTIVE};
+ use crate::{DerpError, DerpNodeAddr, NodeKeyBytes};
+ 
+ /// Outbound message from the caller (or self-pong from the conn thread)
+@@ -226,6 +226,8 @@ fn io_loop(
+     // so sustained inbound (multi-frame WG relay) doesn't desync the stream.
+     let mut frame_reader = crate::frame::FrameReader::new();
+     let mut last_rx = Instant::now();
++    let mut last_data: Option<Instant> = None;
++    let mut active = false;
+     let mut tx_count: u64 = 0;
+     let mut rx_count: u64 = 0;
+ 
+@@ -248,6 +250,9 @@ fn io_loop(
+             }
+             tx_count += 1;
+         }
++        if other_n > 0 {
++            last_data = Some(Instant::now());
++        }
+         if pong_n > 0 || other_n > 0 {
+             // Single flush per batch to amortize TLS/TCP overhead.
+             if let Err(e) = tls.flush() {
+@@ -265,9 +270,18 @@ fn io_loop(
+         }
+ 
+         // 2. Try to read one frame (preserving partial bytes across timeouts).
++        let now_active = last_data.is_some_and(|t| t.elapsed() < DATA_WINDOW);
++        if now_active != active {
++            active = now_active;
++            let tick = if active { READ_TICK_ACTIVE } else { READ_TICK };
++            let _ = tls.sock.set_read_timeout(Some(tick));
++        }
+         match frame_reader.poll_frame(&mut tls) {
+             Ok(Some((ty, payload))) => {
+                 last_rx = Instant::now();
++                if matches!(ty, FrameType::RecvPacket) {
++                    last_data = Some(last_rx);
++                }
+                 rx_count += 1;
+                 if let HandleAction::Restart { delay } =
+                     handle_frame(region, ty, payload, &tx_self, &rx_sink)
+diff --git a/crates/ts-derp/src/handshake.rs b/crates/ts-derp/src/handshake.rs
+index 8e3cfe6..ada2485 100644
+--- a/crates/ts-derp/src/handshake.rs
++++ b/crates/ts-derp/src/handshake.rs
+@@ -237,6 +237,13 @@ fn dial_tcp(host_port: &str) -> Result<TcpStream, DerpError> {
+ fn wrap_tls(tcp: TcpStream, server_name: &str) -> Result<DerpTls, DerpError> {
+     let mut roots = RootCertStore::empty();
+     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
++    // Test networks bring their own certificate; never on the Vita
++    #[cfg(not(target_os = "vita"))]
++    if let Ok(path) = std::env::var("VSL_TEST_CA_DER") {
++        if let Ok(der) = std::fs::read(path) {
++            let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
++        }
++    }
+     // builder_with_provider(ring) bypasses rustls' process-default
+     // CryptoProvider OnceLock (forbidden on the SUPRX thread; S6 audit).
+     let config = ClientConfig::builder_with_provider(
+diff --git a/crates/ts-derp/src/magic.rs b/crates/ts-derp/src/magic.rs
+index acd2fad..9246148 100644
+--- a/crates/ts-derp/src/magic.rs
++++ b/crates/ts-derp/src/magic.rs
+@@ -31,7 +31,11 @@ pub const KEEPALIVE_DEADLINE: Duration = Duration::from_secs(125);
+ 
+ /// Per-poll read timeout on the I/O thread. Short enough that pongs
+ /// and outbound tx don't queue more than ~100 ms behind a slow read.
+-pub const READ_TICK: Duration = Duration::from_millis(100);
++pub const READ_TICK: Duration = Duration::from_millis(30);
++/// Outgoing frames wait for the read to return, so it has to be short while data flows. Letting
++/// them pile up also overflows the relay's small per-client queue.
++pub const READ_TICK_ACTIVE: Duration = Duration::from_millis(2);
++pub const DATA_WINDOW: Duration = Duration::from_millis(1000);
+ 
+ /// Max region conns we keep alive concurrently. Per PLAN-V1 §M8.
+ pub const DEFAULT_MAX_CONNS: usize = 8;
+diff --git a/crates/ts-magicsock/src/lib.rs b/crates/ts-magicsock/src/lib.rs
+index 677a5c4..ee00d91 100644
+--- a/crates/ts-magicsock/src/lib.rs
++++ b/crates/ts-magicsock/src/lib.rs
+@@ -109,7 +109,11 @@ const LEARNED_SRC_TTL: Duration = Duration::from_secs(10 * 60);
+ /// an enqueued outbound packet waits before the worker drains+sends it (the
+ /// M16 worker-thread send fix). Lowered from 500ms so WG handshakes/replies
+ /// egress promptly.
+-const RECV_TIMEOUT: Duration = Duration::from_millis(50);
++const RECV_TIMEOUT: Duration = Duration::from_millis(20);
++/// Queued datagrams wait for `recv_from` to return, so it may only take this long while there is
++/// traffic.
++const RECV_TIMEOUT_ACTIVE: Duration = Duration::from_millis(2);
++const ACTIVE_WINDOW: Duration = Duration::from_millis(1000);
+ 
+ /// Outbound send queue: `MagicSocketCtl::send_to` enqueues here and the v4
+ /// worker drains+transmits it on its own thread. M16 fix — on the Vita's
+@@ -303,6 +307,33 @@ pub struct MagicSocket {
+     shutdown: Arc<AtomicBool>,
+ }
+ 
++/// A video keyframe arrives as one burst of packets, more than the default buffer holds.
++#[cfg(unix)]
++fn grow_receive_buffer(socket: &UdpSocket) {
++    use std::os::fd::AsRawFd;
++    extern "C" {
++        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
++    }
++    #[cfg(target_os = "vita")]
++    const SOL_SOCKET: i32 = 0xffff;
++    #[cfg(target_os = "vita")]
++    const SO_RCVBUF: i32 = 0x1002;
++    #[cfg(not(target_os = "vita"))]
++    const SOL_SOCKET: i32 = 1;
++    #[cfg(not(target_os = "vita"))]
++    const SO_RCVBUF: i32 = 8;
++    for size in [1024 * 1024, 512 * 1024, 256 * 1024] {
++        // SAFETY: the descriptor is open and `size` outlives the call.
++        if unsafe { setsockopt(socket.as_raw_fd(), SOL_SOCKET, SO_RCVBUF, &size, 4) } == 0 {
++            info!(size, "magicsock.rcvbuf");
++            return;
++        }
++    }
++}
++
++#[cfg(not(unix))]
++fn grow_receive_buffer(_: &UdpSocket) {}
++
+ impl MagicSocket {
+     /// Bind UDP sockets (IPv4 always, IPv6 best-effort) and spawn the
+     /// receive + ping-pump worker thread(s). `bind_addr_v4` is normally
+@@ -321,6 +352,7 @@ impl MagicSocket {
+         non_disco_tx: Sender<NonDiscoPacket>,
+     ) -> Result<(Self, MagicSocketCtl), MagicError> {
+         let socket_v4 = UdpSocket::bind(bind_addr_v4)?;
++        grow_receive_buffer(&socket_v4);
+         socket_v4.set_read_timeout(Some(RECV_TIMEOUT))?;
+         let local_addr_v4 = socket_v4.local_addr()?;
+         info!(%local_addr_v4, "magicsock.bind.v4");
+@@ -888,6 +920,8 @@ fn worker_loop(
+     let mut buf = vec![0u8; RECV_BUF];
+     let mut last_ping_pump = Instant::now() - HEARTBEAT_INTERVAL;
+     let (send_v4, send_v6) = send_sockets;
++    let mut last_traffic = Instant::now() - ACTIVE_WINDOW;
++    let mut active = false;
+ 
+     loop {
+         if shutdown.load(Ordering::Acquire) {
+@@ -909,8 +943,14 @@ fn worker_loop(
+         }
+ 
+         // Receive (blocks up to RECV_TIMEOUT).
++        let now_active = last_traffic.elapsed() < ACTIVE_WINDOW;
++        if now_active != active {
++            active = now_active;
++            let _ = socket.set_read_timeout(Some(if active { RECV_TIMEOUT_ACTIVE } else { RECV_TIMEOUT }));
++        }
+         match socket.recv_from(&mut buf) {
+             Ok((n, src)) => {
++                last_traffic = Instant::now();
+                 let sockets = Sockets {
+                     v4: &send_v4,
+                     v6: send_v6.as_deref(),
+@@ -953,6 +993,7 @@ fn worker_loop(
+                 let item = q.lock().pop_front();
+                 match item {
+                     Some((addr, bytes)) => {
++                        last_traffic = Instant::now();
+                         let sock = if addr.is_ipv4() {
+                             &send_v4
+                         } else {
+diff --git a/crates/ts-magicsock/src/netcheck.rs b/crates/ts-magicsock/src/netcheck.rs
+index 983af9c..97b1cb9 100644
+--- a/crates/ts-magicsock/src/netcheck.rs
++++ b/crates/ts-magicsock/src/netcheck.rs
+@@ -231,7 +231,12 @@ fn discover_one_family(
+     want_v6: bool,
+ ) -> Option<SocketAddr> {
+     let family_label = if want_v6 { "v6" } else { "v4" };
++    // Every step below can take seconds to time out on a restricted network
++    let started = std::time::Instant::now();
+     for target_str in PUBLIC_STUN_FALLBACKS {
++        if started.elapsed() > Duration::from_secs(4) {
++            break;
++        }
+         // Resolve hostname → SocketAddr for the requested family.
+         // Google/Cloudflare/Twilio publish both A and AAAA records.
+         let resolved: Option<SocketAddr> = match target_str.to_socket_addrs() {
+diff --git a/crates/vsl-tunnel/Cargo.toml b/crates/vsl-tunnel/Cargo.toml
+new file mode 100644
+index 0000000..fa6fbd9
+--- /dev/null
++++ b/crates/vsl-tunnel/Cargo.toml
+@@ -0,0 +1,16 @@
++[package]
++name = "vsl-tunnel"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++publish.workspace = true
++
++[lib]
++name = "vsl_tunnel"
++crate-type = ["staticlib", "rlib"]
++
++[dependencies]
++tailscale-vita = { path = "../tailscale-vita" }
++netstack       = { path = "../netstack" }
++vita-log       = { path = "../vita-log" }
++qrcodegen      = "1.8"
+diff --git a/crates/vsl-tunnel/include/vsl_tunnel.h b/crates/vsl-tunnel/include/vsl_tunnel.h
+new file mode 100644
+index 0000000..bde40bb
+--- /dev/null
++++ b/crates/vsl-tunnel/include/vsl_tunnel.h
+@@ -0,0 +1,56 @@
++/* Tailscale inside VSL: a tailnet client with plain UDP sockets. */
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++typedef enum TunnelState {
++    TUNNEL_OFF = 0,
++    TUNNEL_CONNECTING,
++    TUNNEL_NEEDS_LOGIN,
++    TUNNEL_ONLINE,
++    TUNNEL_FAILED,
++} TunnelState;
++
++typedef struct TunnelStatus {
++    /* A TunnelState. Not declared as one: enums have no fixed size, and are one byte on the Vita */
++    int32_t state;
++    uint8_t ip[4];
++    char loginUrl[160];
++    char error[160];
++} TunnelStatus;
++
++typedef struct TunnelPeer {
++    uint8_t ip[4];
++    bool online;
++    /* Reached directly rather than through a relay */
++    bool direct;
++    uint32_t rttMs;
++    char name[48];
++} TunnelPeer;
++
++/* Must match the Rust side */
++_Static_assert(sizeof(TunnelStatus) == 328 && offsetof(TunnelStatus, loginUrl) == 8, "TunnelStatus layout");
++_Static_assert(sizeof(TunnelPeer) == 60 && offsetof(TunnelPeer, name) == 12, "TunnelPeer layout");
++
++/** Starts connecting in the background. Keys are kept in stateDir. controlUrl and authKey may be NULL. */
++bool TunnelStart(const char *stateDir, const char *hostname, const char *controlUrl, const char *authKey);
++void TunnelStop(void);
++void TunnelGetStatus(TunnelStatus *status);
++/** @return number of peers written */
++size_t TunnelGetPeers(TunnelPeer *peers, size_t max);
++/** Side length of the QR code for text, or 0. modules gets size * size bytes, 1 for dark. */
++size_t TunnelQR(const char *text, uint8_t *modules, size_t max);
++
++typedef struct TunnelSocket TunnelSocket;
++
++/** @return NULL while the tunnel isn't up. port 0 picks a free one. */
++TunnelSocket *TunnelSocketOpen(uint16_t port);
++void TunnelSocketClose(TunnelSocket *socket);
++/** False once the tunnel this socket belongs to is gone; close it and open another. */
++bool TunnelSocketAlive(const TunnelSocket *socket);
++bool TunnelSocketSend(TunnelSocket *socket, const uint8_t ip[4], uint16_t port, const void *data, size_t len);
++/** @return datagram length, or -1 if none came in time */
++int TunnelSocketReceive(TunnelSocket *socket, void *data, size_t max, uint32_t timeoutUs, uint8_t ip[4],
++                        uint16_t *port);
+diff --git a/crates/vsl-tunnel/src/lib.rs b/crates/vsl-tunnel/src/lib.rs
+new file mode 100644
+index 0000000..26826f1
+--- /dev/null
++++ b/crates/vsl-tunnel/src/lib.rs
+@@ -0,0 +1,314 @@
++//! C API over `tailscale-vita` for VSL. See `include/vsl_tunnel.h`.
++
++use std::ffi::{c_char, c_int, CStr};
++use std::net::Ipv4Addr;
++use std::panic::{catch_unwind, AssertUnwindSafe};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Mutex;
++use std::time::Duration;
++
++use netstack::udp::UdpPort;
++use netstack::StackHandle;
++use tailscale_vita::{current_snapshot, run_supervised, Config, OnlineState, RuntimeSnapshot};
++
++static STACK: Mutex<Option<StackHandle>> = Mutex::new(None);
++static RUNNING: AtomicBool = AtomicBool::new(false);
++static STOP: AtomicBool = AtomicBool::new(false);
++static FAILURE: Mutex<String> = Mutex::new(String::new());
++
++const OFF: c_int = 0;
++const CONNECTING: c_int = 1;
++const NEEDS_LOGIN: c_int = 2;
++const ONLINE: c_int = 3;
++const FAILED: c_int = 4;
++
++#[repr(C)]
++pub struct Status {
++    state: c_int,
++    ip: [u8; 4],
++    login_url: [u8; 160],
++    error: [u8; 160],
++}
++
++#[repr(C)]
++pub struct PeerInfo {
++    ip: [u8; 4],
++    online: bool,
++    direct: bool,
++    rtt_ms: u32,
++    name: [u8; 48],
++}
++
++fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++fn copy_str(dst: &mut [u8], s: &str) {
++    dst.fill(0);
++    let mut n = s.len().min(dst.len() - 1);
++    while !s.is_char_boundary(n) {
++        n -= 1;
++    }
++    dst[..n].copy_from_slice(&s.as_bytes()[..n]);
++}
++
++/// # Safety
++/// `p` must be NULL or a NUL-terminated string.
++unsafe fn string(p: *const c_char) -> Option<String> {
++    if p.is_null() {
++        return None;
++    }
++    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
++}
++
++/// Forgets the stack when the runtime that owns it goes away.
++struct Session;
++
++impl Drop for Session {
++    fn drop(&mut self) {
++        *locked(&STACK) = None;
++    }
++}
++
++fn run(config: Config) -> Result<(), String> {
++    run_supervised(
++        config,
++        || STOP.load(Ordering::Relaxed),
++        |rt| {
++            *locked(&STACK) = Some(rt.netstack().handle());
++            Session
++        },
++    )
++    .map(|_| ())
++    .map_err(|e| e.to_string())
++}
++
++/// # Safety
++/// The arguments must be NULL or NUL-terminated strings; the first two must not be NULL.
++#[no_mangle]
++pub unsafe extern "C" fn TunnelStart(
++    state_dir: *const c_char,
++    hostname: *const c_char,
++    control_url: *const c_char,
++    auth_key: *const c_char,
++) -> bool {
++    let (Some(state_dir), Some(hostname)) = (unsafe { string(state_dir) }, unsafe { string(hostname) }) else {
++        return false;
++    };
++    let control_url = unsafe { string(control_url) };
++    let auth_key = unsafe { string(auth_key) }.unwrap_or_default();
++    if RUNNING.swap(true, Ordering::AcqRel) {
++        return false;
++    }
++    STOP.store(false, Ordering::Relaxed);
++    locked(&FAILURE).clear();
++    let log = vita_log::LogConfig {
++        path: format!("{state_dir}/tunnel.log"),
++        filter: std::env::var("VSL_LOG").unwrap_or_else(|_| "info".into()),
++        rotate_bytes: 512 * 1024,
++        keep_files: 1,
++    };
++    if vita_log::init_with_config(log).is_ok() {
++        std::panic::set_hook(Box::new(|p| vita_log::error!("panic: {}", p)));
++    }
++    // Test networks only; the app never passes a control server
++    let insecure = cfg!(not(target_os = "vita"));
++    let config = Config {
++        control_url: control_url.unwrap_or_else(|| "https://controlplane.tailscale.com".into()),
++        control_server_key: None,
++        insecure_allow_http_control: insecure,
++        auth_key,
++        hostname,
++        log_level: "info".into(),
++        state_dir,
++        demo_port: 0,
++        max_derp_conns: 4,
++        listener_pool_size: 1,
++        run_window_secs: None,
++        capver: 138,
++        suprx_host_only: false,
++        localapi_port: None,
++        ftp: Default::default(),
++        taildrop: Default::default(),
++        egress_probe: Default::default(),
++        tailnet: Default::default(),
++    };
++    let spawned = std::thread::Builder::new()
++        .name("tunnel".into())
++        .stack_size(512 * 1024)
++        .spawn(move || {
++            let failure = match catch_unwind(AssertUnwindSafe(|| run(config))) {
++                Ok(Ok(())) => String::new(),
++                Ok(Err(e)) => e,
++                Err(p) => {
++                    let what = p
++                        .downcast_ref::<String>()
++                        .map(String::as_str)
++                        .or_else(|| p.downcast_ref::<&str>().copied())
++                        .unwrap_or("unknown");
++                    format!("internal error: {what}")
++                }
++            };
++            vita_log::info!("tunnel.exit: {}", failure);
++            *locked(&STACK) = None;
++            *locked(&FAILURE) = failure;
++            RUNNING.store(false, Ordering::Release);
++        });
++    if spawned.is_err() {
++        *locked(&FAILURE) = "out of memory".into();
++        RUNNING.store(false, Ordering::Release);
++    }
++    spawned.is_ok()
++}
++
++#[no_mangle]
++pub extern "C" fn TunnelStop() {
++    STOP.store(true, Ordering::Relaxed);
++}
++
++fn state_of(s: &RuntimeSnapshot) -> c_int {
++    match s.lifecycle {
++        OnlineState::NeedsLogin => NEEDS_LOGIN,
++        OnlineState::AuthFailed | OnlineState::SecurityFailed => FAILED,
++        // An address and peers are all it takes; the relays may be out of reach when direct
++        // paths work
++        _ if !s.our_addrs.is_empty() && locked(&STACK).is_some() => ONLINE,
++        _ => CONNECTING,
++    }
++}
++
++/// # Safety
++/// `out` must point to a writable `TunnelStatus`.
++#[no_mangle]
++pub unsafe extern "C" fn TunnelGetStatus(out: *mut Status) {
++    let mut st = Status { state: OFF, ip: [0; 4], login_url: [0; 160], error: [0; 160] };
++    if RUNNING.load(Ordering::Acquire) {
++        st.state = CONNECTING;
++        if let Some(s) = current_snapshot() {
++            st.state = state_of(&s);
++            if let Some(a) = s.our_addrs.first() {
++                st.ip = a.addr.octets();
++            }
++            copy_str(&mut st.login_url, s.auth_url.as_deref().unwrap_or(""));
++            copy_str(&mut st.error, s.fatal_reason.as_deref().unwrap_or(""));
++        }
++    } else {
++        let failure = locked(&FAILURE);
++        if !failure.is_empty() {
++            st.state = FAILED;
++            copy_str(&mut st.error, &failure);
++        }
++    }
++    unsafe { out.write(st) };
++}
++
++/// # Safety
++/// `out` must have room for `max` entries.
++#[no_mangle]
++pub unsafe extern "C" fn TunnelGetPeers(out: *mut PeerInfo, max: usize) -> usize {
++    if locked(&STACK).is_none() {
++        return 0;
++    }
++    let Some(s) = current_snapshot() else { return 0 };
++    let mut n = 0;
++    for p in s.peers.values() {
++        let Some(ip) = p.tailscale_ip else { continue };
++        if n == max {
++            break;
++        }
++        let mut info = PeerInfo {
++            ip: ip.octets(),
++            online: p.online,
++            direct: p.direct_path_alive,
++            rtt_ms: p.direct_path_rtt_ms.unwrap_or(0) as u32,
++            name: [0; 48],
++        };
++        copy_str(&mut info.name, &p.name);
++        unsafe { out.add(n).write(info) };
++        n += 1;
++    }
++    n
++}
++
++/// # Safety
++/// `text` must be NUL-terminated, `modules` must have room for `max` bytes.
++#[no_mangle]
++pub unsafe extern "C" fn TunnelQR(text: *const c_char, modules: *mut u8, max: usize) -> usize {
++    let Some(text) = (unsafe { string(text) }) else { return 0 };
++    let Ok(code) = qrcodegen::QrCode::encode_text(&text, qrcodegen::QrCodeEcc::Low) else {
++        return 0;
++    };
++    let size = code.size() as usize;
++    if size * size > max {
++        return 0;
++    }
++    for i in 0..size * size {
++        let dark = code.get_module((i % size) as i32, (i / size) as i32);
++        unsafe { modules.add(i).write(dark as u8) };
++    }
++    size
++}
++
++#[no_mangle]
++pub extern "C" fn TunnelSocketOpen(port: u16) -> *mut UdpPort {
++    let stack = locked(&STACK).clone();
++    match stack.and_then(|s| UdpPort::bind(&s, port)) {
++        Some(p) => Box::into_raw(Box::new(p)),
++        None => std::ptr::null_mut(),
++    }
++}
++
++/// # Safety
++/// `s` must be NULL or come from `TunnelSocketOpen`, and not be used by anyone any more.
++#[no_mangle]
++pub unsafe extern "C" fn TunnelSocketClose(s: *mut UdpPort) {
++    if !s.is_null() {
++        drop(unsafe { Box::from_raw(s) });
++    }
++}
++
++/// # Safety
++/// `s` must be an open socket.
++#[no_mangle]
++pub unsafe extern "C" fn TunnelSocketAlive(s: *const UdpPort) -> bool {
++    !unsafe { &*s }.is_dead()
++}
++
++/// # Safety
++/// `s` must be an open socket, `ip` point to 4 bytes and `data` to `len`.
++#[no_mangle]
++pub unsafe extern "C" fn TunnelSocketSend(
++    s: *mut UdpPort,
++    ip: *const u8,
++    port: u16,
++    data: *const u8,
++    len: usize,
++) -> bool {
++    let ip = Ipv4Addr::from(unsafe { ip.cast::<[u8; 4]>().read() });
++    unsafe { (*s).send_to(ip, port, std::slice::from_raw_parts(data, len)) }
++}
++
++/// # Safety
++/// `s` must be an open socket, `data` have room for `max` bytes and `ip` for 4.
++#[no_mangle]
++pub unsafe extern "C" fn TunnelSocketReceive(
++    s: *mut UdpPort,
++    data: *mut u8,
++    max: usize,
++    timeout_us: u32,
++    ip: *mut u8,
++    port: *mut u16,
++) -> c_int {
++    let Some((src, src_port, d)) =
++        (unsafe { &*s }).recv_from(Duration::from_micros(u64::from(timeout_us)))
++    else {
++        return -1;
++    };
++    let n = d.len().min(max);
++    unsafe {
++        data.copy_from_nonoverlapping(d.as_ptr(), n);
++        ip.cast::<[u8; 4]>().write(src.octets());
++        port.write(src_port);
++    }
++    n as c_int
++}
+diff --git a/crates/wg-engine/src/lib.rs b/crates/wg-engine/src/lib.rs
+index b05b312..7be640d 100644
+--- a/crates/wg-engine/src/lib.rs
++++ b/crates/wg-engine/src/lib.rs
+@@ -56,7 +56,16 @@ pub mod selection_log {
+     static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+     const CAP: usize = 96;
+ 
+-    pub(crate) fn record(line: String) {
++    /// Off unless someone wants the lines: this is called for every packet.
++    pub static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++    pub(crate) fn record_with(line: impl FnOnce() -> String) {
++        if ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
++            record(line());
++        }
++    }
++
++    fn record(line: String) {
+         let mut g = match LOG.lock() {
+             Ok(g) => g,
+             Err(poisoned) => poisoned.into_inner(),
+diff --git a/crates/wg-engine/src/peer.rs b/crates/wg-engine/src/peer.rs
+index 6457199..2fcc158 100644
+--- a/crates/wg-engine/src/peer.rs
++++ b/crates/wg-engine/src/peer.rs
+@@ -151,4 +151,6 @@ pub struct PeerStats {
+     pub tx_bytes: u64,
+     pub last_rx: Option<Instant>,
+     pub last_handshake: Option<Instant>,
++    /// When something last had to be sent to this peer
++    pub last_wanted: Option<Instant>,
+ }
+diff --git a/crates/wg-engine/src/pump.rs b/crates/wg-engine/src/pump.rs
+index 1e1e2c0..9edc096 100644
+--- a/crates/wg-engine/src/pump.rs
++++ b/crates/wg-engine/src/pump.rs
+@@ -16,13 +16,45 @@ use crate::InboundPolicy;
+ 
+ /// Buffer size for `Tunn::encapsulate` / `decapsulate` work area. Per
+ /// boringtun docs: at least src.len() + 32 and at least 148 bytes.
++/// UDP exchanges started from this side: (peer address, peer port, our port). Replies to them pass
++/// whatever the packet filter says, as in the official client.
++#[derive(Default)]
++struct Flows(std::collections::HashMap<(std::net::Ipv4Addr, u16, u16), Instant>);
++
++const FLOW_TTL: Duration = Duration::from_secs(120);
++
++impl Flows {
++    fn sent(&mut self, pkt: &[u8]) {
++        let Some(m) = parse_ipv4_meta(pkt) else { return };
++        let ihl = usize::from(pkt[0] & 0x0f) * 4;
++        let (17, Some(port)) = (m.protocol, m.dst_port) else { return };
++        let ours = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
++        let now = Instant::now();
++        if self.0.len() >= 256 {
++            self.0.retain(|_, t| now.duration_since(*t) < FLOW_TTL);
++        }
++        self.0.insert((m.dst, port, ours), now);
++    }
++
++    fn is_reply(&self, pkt: &[u8], m: &Ipv4Meta) -> bool {
++        let ihl = usize::from(pkt[0] & 0x0f) * 4;
++        let (17, Some(ours)) = (m.protocol, m.dst_port) else { return false };
++        let port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
++        self.0.get(&(m.src, port, ours)).is_some_and(|t| t.elapsed() < FLOW_TTL)
++    }
++}
++
+ const SCRATCH: usize = 2048;
+ 
+ /// Transport recv timeout — short enough to keep latency low, long enough
+ /// that the pump isn't busy-spinning when idle.
+-const RECV_TIMEOUT: Duration = Duration::from_millis(50);
++const RECV_TIMEOUT: Duration = Duration::from_millis(20);
++const RECV_TIMEOUT_ACTIVE: Duration = Duration::from_millis(2);
++const ACTIVE_WINDOW: Duration = Duration::from_millis(500);
+ 
+ /// Timer-tick cadence (per WireGuard whitepaper §5.6 + boringtun reference Device).
++const WANTED_WINDOW: Duration = Duration::from_secs(15);
++
+ const TIMER_TICK: Duration = Duration::from_millis(250);
+ 
+ /// Owned outcome of a single Tunn call. Contains no borrows from the
+@@ -58,12 +90,17 @@ pub(crate) fn run<T: Transport + ?Sized>(
+     // handshake collisions during a peer roam.
+ 
+     let mut last_tick = Instant::now();
++    let mut last_traffic = Instant::now();
++    let mut flows = Flows::default();
+ 
+     while !shutdown.load(Ordering::Relaxed) {
+         // 1. Inbound: blocks up to RECV_TIMEOUT.
+-        match transport.recv_with_timeout(RECV_TIMEOUT) {
++        // Outbound packets wait for this too, so keep it short while a stream runs.
++        let wait = if last_traffic.elapsed() < ACTIVE_WINDOW { RECV_TIMEOUT_ACTIVE } else { RECV_TIMEOUT };
++        match transport.recv_with_timeout(wait) {
+             Ok(Some((src_addr, datagram))) => {
+-                info!(?src_addr, n = datagram.len(), "wg.net.rx");
++                trace!(?src_addr, n = datagram.len(), "wg.net.rx");
++                last_traffic = Instant::now();
+                 handle_inbound(
+                     &indices,
+                     &inbound_policy,
+@@ -72,6 +109,7 @@ pub(crate) fn run<T: Transport + ?Sized>(
+                     &datagram,
+                     &tun_rx_q,
+                     &rx_notify,
++                    &flows,
+                 );
+             }
+             Ok(None) => {}
+@@ -82,7 +120,11 @@ pub(crate) fn run<T: Transport + ?Sized>(
+         loop {
+             let pkt = tun_tx_q.lock().pop_front();
+             match pkt {
+-                Some(p) => handle_outbound(&indices, &*transport, hint_ref, &p),
++                Some(p) => {
++                    last_traffic = Instant::now();
++                    flows.sent(&p);
++                    handle_outbound(&indices, &*transport, hint_ref, &p)
++                }
+                 None => break,
+             }
+         }
+@@ -150,6 +192,7 @@ fn handle_inbound<T: Transport + ?Sized>(
+     datagram: &[u8],
+     tun_rx_q: &Arc<Mutex<VecDeque<Vec<u8>>>>,
+     rx_notify: &Arc<(Mutex<bool>, Condvar)>,
++    flows: &Flows,
+ ) {
+     let route = route_inbound(indices, datagram);
+     let peers: Vec<Arc<Peer>> = match route {
+@@ -230,7 +273,7 @@ fn handle_inbound<T: Transport + ?Sized>(
+         // packet arrived via Udp(addr), we already validated that
+         // path with Disco and addr is reachable.
+         for bytes in net_outputs {
+-            crate::selection_log::record(format!(
++            crate::selection_log::record_with(|| format!(
+                 "k=r peer={} idx={} to={} n={}",
+                 short_hex(&peer.pubkey),
+                 peer.our_index,
+@@ -254,7 +297,9 @@ fn handle_inbound<T: Transport + ?Sized>(
+                 warn!(peer_pub = %short_hex(&peer.pubkey), src = %meta.src, "dropping inbound packet with unowned source");
+                 continue;
+             }
+-            if !inbound_policy
++            // Only the first fragment of a datagram has a port to filter on; without it the
++            // rest never becomes a datagram.
++            if !meta.later_fragment && !flows.is_reply(&plaintext, &meta) && !inbound_policy
+                 .load()
+                 .allows(meta.src, meta.dst, meta.protocol, meta.dst_port)
+             {
+@@ -268,7 +313,7 @@ fn handle_inbound<T: Transport + ?Sized>(
+                 s.last_rx = Some(Instant::now());
+             }
+             tun_rx_q.lock().push_back(plaintext);
+-            info!(peer_pub = %short_hex(&peer.pubkey), n = len, "wg.tun.rx");
++            trace!(peer_pub = %short_hex(&peer.pubkey), n = len, "wg.tun.rx");
+             any_inbound_data = true;
+         }
+ 
+@@ -286,6 +331,7 @@ struct Ipv4Meta {
+     dst: std::net::Ipv4Addr,
+     protocol: u8,
+     dst_port: Option<u16>,
++    later_fragment: bool,
+ }
+ 
+ /// Parse exactly the fields needed for source ownership and packet-filter
+@@ -301,7 +347,9 @@ fn parse_ipv4_meta(pkt: &[u8]) -> Option<Ipv4Meta> {
+     let protocol = pkt[9];
+     let src = std::net::Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+     let dst = std::net::Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
++    let later_fragment = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff != 0;
+     let dst_port = match protocol {
++        _ if later_fragment => None,
+         6 | 17 if pkt.len() >= ihl + 4 => Some(u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]])),
+         6 | 17 => return None,
+         _ => None,
+@@ -311,6 +359,7 @@ fn parse_ipv4_meta(pkt: &[u8]) -> Option<Ipv4Meta> {
+         dst,
+         protocol,
+         dst_port,
++        later_fragment,
+     })
+ }
+ 
+@@ -334,12 +383,13 @@ fn handle_outbound<T: Transport + ?Sized>(
+             return;
+         }
+     };
++    peer.stats.lock().last_wanted = Some(Instant::now());
+     // Fork-B: record the FULL selection — which peer the allowed-ips
+     // index resolved this inner dst to, and every pick_addr input — so
+     // the probe's `wgsel:` trace attributes each data frame to a peer
+     // object (pubkey + our_index disambiguates zombie instances).
+     let picked = pick_addr(&peer, hint);
+-    crate::selection_log::record(format!(
++    crate::selection_log::record_with(|| format!(
+         "k=d dst={dst} peer={} idx={} pick={} auth={} hint={} ta={} n={}",
+         short_hex(&peer.pubkey),
+         peer.our_index,
+@@ -391,8 +441,14 @@ fn tick_timers<T: Transport + ?Sized>(
+         // makes the active peer re-handshake → session churn → badkey decap
+         // failures), and drowns the real error signal. Only tick peers with a
+         // live session (we've received at least one authenticated packet).
+-        if peer.stats.lock().last_rx.is_none() {
+-            continue;
++        // Peers we are trying to reach need it as well: the timers are what repeats a handshake
++        // whose first packet got lost.
++        {
++            let s = peer.stats.lock();
++            let wanted = s.last_wanted.is_some_and(|t| t.elapsed() < WANTED_WINDOW);
++            if s.last_rx.is_none() && !wanted {
++                continue;
++            }
+         }
+         let addr = match pick_addr(&peer, hint) {
+             Some(a) => a,
+@@ -400,7 +456,7 @@ fn tick_timers<T: Transport + ?Sized>(
+         };
+         let outcome = call_tunn(&peer, |tunn, buf| tunn.update_timers(buf));
+         if let Outcome::Network(bytes) = outcome {
+-            crate::selection_log::record(format!(
++            crate::selection_log::record_with(|| format!(
+                 "k=t peer={} idx={} pick={} auth={} hint={} ta={} n={}",
+                 short_hex(&peer.pubkey),
+                 peer.our_index,
+@@ -466,7 +522,7 @@ fn send_outbound<T: Transport + ?Sized>(
+     } else {
+         // `to=` matters: without the destination this line can't distinguish
+         // direct-vs-DERP-vs-hairpin egress (how the 2026-07-04 path flap was seen).
+-        info!(
++        trace!(
+             peer_pub = %short_hex(peer_pub),
+             to = %fmt_sel(&Some(addr)),
+             bytes = bytes.len(),

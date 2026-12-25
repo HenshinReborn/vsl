@@ -1,0 +1,13 @@
+LIBRARY xinput1_3.dll
+EXPORTS
+  XInputGetState = PassGetState@8 @2
+  XInputSetState = PassSetState@8 @3
+  XInputGetCapabilities = PassGetCapabilities@12 @4
+  XInputEnable = PassEnable@4 @5
+  XInputGetDSoundAudioDeviceGuids = PassGetAudio@12 @6
+  XInputGetBatteryInformation = PassGetBattery@12 @7
+  XInputGetKeystroke = PassGetKeystroke@12 @8
+  XInputGetStateEx = PassGetStateEx@8 @100 NONAME
+  XInputWaitForGuideButton = PassWaitGuide@12 @101 NONAME
+  XInputCancelGuideButtonWait = PassCancelGuide@4 @102 NONAME
+  XInputPowerOffController = PassPowerOff@4 @103 NONAME

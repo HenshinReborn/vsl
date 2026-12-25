@@ -1,0 +1,7 @@
+/third_party/
+/build/
+*.vpk
+*.dll
+*.log
+*.elf
+__pycache__/
