@@ -14,10 +14,13 @@
 #define QUIT_KEYS (KEY_L | KEY_R | KEY_START)
 #define QUIT_HOLD_MS 1000
 #define CHORD_KEYS (KEY_L | KEY_R | KEY_SELECT)
-/* The computer first sees L, R and Select let go, and then a press that is always equally long. A very short one
+/* The computer first sees everything let go, and then a press that is always equally long. A very short one
  * was sometimes missed, and Steam takes a long one for something else. */
-#define CHORD_AFTER_MS 60
-#define CHORD_PRESS_MS 200
+#define SHORTCUT_AFTER_MS 100
+#define SHORTCUT_PRESS_MS 200
+/* Steam's button together with another one means something else to Steam: with RT it takes a screenshot. A finger
+ * on the rear pad is enough for that, so nothing else gets through until this long after the press. */
+#define SHORTCUT_REST_MS 100
 /* The PS button: longer than this is a long press, which is for the system */
 #define PS_LONG_MS 500
 /* Another press within this time belongs to the same series */
@@ -60,7 +63,13 @@ static struct {
     uint32_t swallowed;
     /* L + R + Select was pressed, and not all of them are up again */
     bool chord;
-    uint64_t chordAt;
+    /* An action that is pressed on its own, and when that was asked for, or 0 */
+    int shortcut;
+    uint64_t shortcutAt;
+    /* What was held back during it, for the log */
+    uint32_t heldKeys;
+    unsigned heldSpots;
+    bool heldSticks;
     /* PS button */
     bool psDown, psWithSystem;
     int psPresses;
@@ -150,6 +159,37 @@ static void Add(Wanted *wanted, int actionIndex) {
     }
 }
 
+static void StartShortcut(int action, uint64_t now) {
+    if (Now.shortcutAt != 0) return;
+    Now.shortcut = action;
+    Now.shortcutAt = now;
+    Now.heldKeys = 0;
+    Now.heldSpots = 0;
+    Now.heldSticks = false;
+}
+
+/* @return whether everything else has to wait */
+static bool UpdateShortcut(Wanted *wanted, uint64_t now) {
+    if (Now.shortcutAt == 0) return false;
+    const uint64_t since = now - Now.shortcutAt;
+    if (since >= SHORTCUT_AFTER_MS + SHORTCUT_PRESS_MS + SHORTCUT_REST_MS) {
+        Now.shortcutAt = 0;
+        if (Now.heldKeys != 0 || Now.heldSpots != 0 || Now.heldSticks) {
+            Journal("Held back during the shortcut: buttons 0x%x, rear pad%s%s%s%s%s, sticks %s", (unsigned) Now.heldKeys,
+                    Now.heldSpots == 0 ? " no" : "", Now.heldSpots & 1 ? " top left" : "",
+                    Now.heldSpots & 2 ? " top right" : "", Now.heldSpots & 4 ? " bottom left" : "",
+                    Now.heldSpots & 8 ? " bottom right" : "", Now.heldSticks ? "yes" : "no");
+        }
+        return false;
+    }
+    if (since >= SHORTCUT_AFTER_MS && since < SHORTCUT_AFTER_MS + SHORTCUT_PRESS_MS) Add(wanted, Now.shortcut);
+    return true;
+}
+
+static bool IsSteamButton(int action) {
+    return (Actions[action].pad & PAD_GUIDE) != 0;
+}
+
 /* @return the action to hold down right now, or 0 */
 static int PsButton(bool down, uint64_t now) {
     if (!HasPsActions()) return 0;
@@ -184,7 +224,11 @@ static int PsButton(bool down, uint64_t now) {
     if (Now.psPresses > 0 && !down && (Now.psPresses >= most || now - Now.psUpSince > PS_SERIES_MS)) {
         const int presses = Now.psPresses < most ? Now.psPresses : most;
         Now.psAction = Settings.bindings[SPOT_PS_ONCE + presses - 1];
-        Now.psActionUntil = now + PS_ACTION_MS;
+        if (IsSteamButton(Now.psAction)) {
+            StartShortcut(Now.psAction, now);
+        } else {
+            Now.psActionUntil = now + PS_ACTION_MS;
+        }
         Journal("PS button: %d x, does \"%s\"", presses, Actions[Now.psAction].label);
         Now.psPresses = 0;
     }
@@ -375,7 +419,7 @@ static int RearSpot(const Finger *finger) {
 }
 
 /* A finger counts for the place where it came down. One that rests elsewhere and slides doesn't press anything. */
-static void Rear(const Controls *controls, Wanted *wanted) {
+static void Rear(const Controls *controls, Wanted *wanted, bool alone) {
     const int before = Now.rearCount;
     __typeof__(Now.rear) old;
     memcpy(old, Now.rear, sizeof(old));
@@ -386,6 +430,11 @@ static void Rear(const Controls *controls, Wanted *wanted) {
         while (known < before && old[known].id != finger->id) known++;
         Now.rear[i].id = finger->id;
         Now.rear[i].spot = known < before ? old[known].spot : RearSpot(finger);
+        if (alone && Now.rear[i].spot >= 0) {
+            /* Until this finger is lifted, or it would press something in the menu that just opened */
+            Now.heldSpots |= 1u << (Now.rear[i].spot - SPOT_REAR_TOP_LEFT);
+            Now.rear[i].spot = -1;
+        }
         if (Now.rear[i].spot >= 0) Add(wanted, Settings.bindings[Now.rear[i].spot]);
     }
 }
@@ -411,7 +460,11 @@ static bool UpdateMenu(uint32_t keys, Wanted *wanted, uint64_t now) {
         }
         Now.menuSure = false;
         Now.menuAction = ActionByName(row->action);
-        Now.menuActionUntil = now + PS_ACTION_MS;
+        if (IsSteamButton(Now.menuAction)) {
+            StartShortcut(Now.menuAction, now);
+        } else {
+            Now.menuActionUntil = now + PS_ACTION_MS;
+        }
         Journal("Menu: \"%s\"", row->label);
     }
     return false;
@@ -472,7 +525,7 @@ bool PlayUpdate(IHS_Session *session, const Controls *controls) {
         if ((keys & CHORD_KEYS) == CHORD_KEYS) {
             if (!Now.chord) {
                 Journal("L + R + Select: \"%s\"", Actions[Settings.bindings[SPOT_CHORD]].label);
-                Now.chordAt = now;
+                StartShortcut(Settings.bindings[SPOT_CHORD], now);
             }
             Now.chord = true;
         } else if ((keys & CHORD_KEYS) == 0) {
@@ -480,28 +533,32 @@ bool PlayUpdate(IHS_Session *session, const Controls *controls) {
         }
         /* The last one to be let go shouldn't do anything in the menu that just opened */
         if (Now.chord) keys &= ~(uint32_t) CHORD_KEYS;
-        if (Now.chordAt != 0 && now >= Now.chordAt + CHORD_AFTER_MS) {
-            if (now < Now.chordAt + CHORD_AFTER_MS + CHORD_PRESS_MS) {
-                Add(&wanted, Settings.bindings[SPOT_CHORD]);
-            } else {
-                Now.chordAt = 0;
-            }
-        }
+    }
+    const bool alone = UpdateShortcut(&wanted, now);
+    if (alone) {
+        /* These don't count until they are let go, like the fingers in Rear */
+        Now.heldKeys |= keys;
+        Now.swallowed |= keys;
+        keys = 0;
     }
 
     for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) {
         if (keys & buttons[i].key) Add(&wanted, Settings.bindings[buttons[i].spot]);
     }
-    Rear(controls, &wanted);
+    Rear(controls, &wanted, alone);
     Add(&wanted, PsButton((controls->keys & KEY_PS) != 0, now));
     const bool busy = IHS_SessionUnconfirmedMessages(session) > BUSY_MESSAGES;
     Touch(session, controls, &wanted, busy, now);
     WatchRightStick(controls, now);
 
-    wanted.pad.leftX = Axis(controls->leftX);
-    wanted.pad.leftY = Axis(controls->leftY);
-    wanted.pad.rightX = Axis(controls->rightX);
-    wanted.pad.rightY = Axis(controls->rightY);
+    if (alone) {
+        if (controls->leftX != 0 || controls->leftY != 0 || controls->rightX != 0 || controls->rightY != 0) Now.heldSticks = true;
+    } else {
+        wanted.pad.leftX = Axis(controls->leftX);
+        wanted.pad.leftY = Axis(controls->leftY);
+        wanted.pad.rightX = Axis(controls->rightX);
+        wanted.pad.rightY = Axis(controls->rightY);
+    }
     PadSet(session, &wanted.pad, busy, now);
     SendMouse(session, wanted.mouse);
     SendKeys(session, &wanted);

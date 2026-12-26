@@ -52,7 +52,7 @@ uint64_t OsMillis(void);
 void OsRandom(void *out, size_t size);
 void OsReadControls(Controls *out);
 /** Take the PS button from the system in one of several ways, from 1 to PS_WAYS, or give it back with 0 */
-#define PS_WAYS 4
+#define PS_WAYS 5
 void OsHoldPsButton(int way);
 /** Call regularly while the screen should stay on */
 void OsStayAwake(void);

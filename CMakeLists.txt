@@ -5,7 +5,7 @@ endif ()
 project(vsl C)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
-set(APP_VERSION "0.11")
+set(APP_VERSION "0.12")
 set(TITLE_ID "HMST00001")
 set(LIBS "${CMAKE_SOURCE_DIR}/third_party" CACHE PATH "Where setup.sh put the libraries")
 set(TUNNEL_LIBRARY "${LIBS}/tailscale-vita/target/armv7-sony-vita-newlibeabihf/release/libvsl_tunnel.a"
@@ -37,7 +37,7 @@ target_link_libraries(vsl PRIVATE ihslib "${TUNNEL_LIBRARY}" mbedcrypto
 # UNSAFE gives the extended permissions that the tunnel's network port and the PS button need
 vita_create_self(eboot.bin vsl UNSAFE)
 vita_create_vpk(vsl.vpk ${TITLE_ID} eboot.bin
-        VERSION "00.92"
+        VERSION "00.93"
         NAME "VSL"
         FILE sce_sys/icon0.png sce_sys/icon0.png
         FILE LICENSE LICENSE.txt

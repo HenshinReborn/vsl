@@ -179,15 +179,35 @@ void TestFrame(void) {
         case 11:
             /* Even a very short press arrives as a long enough one */
             if (FakeFrames - StepFrame < 4) { Tap(KEY_L | KEY_R | KEY_SELECT); return; }
-            if (Since() < 400) {
-                Tap(KEY_L | KEY_R);
-                part += PadButtons() == PAD_GUIDE;
-                if (Since() > 120) CHECK((PadButtons() & ~PAD_GUIDE) == 0);
+            if (Since() < 700) {
+                /* A finger rests on RT, which with Steam's button would take a screenshot. A stick and a button
+                 * are held too. */
+                static int others;
+                Tap(KEY_L | KEY_R | KEY_CROSS);
+                FakeControls.rearCount = 1;
+                FakeControls.rear[0] = (Finger) {0.62f, 0.3f, 9};
+                FakeControls.leftX = 1;
+                if (PadButtons() & PAD_GUIDE) {
+                    part++;
+                    others += PadButtons() != PAD_GUIDE || PadAxis(5) != 0 || PadAxis(0) != 0;
+                }
+                if (Since() > 90) CHECK((PadButtons() & ~PAD_GUIDE) == 0 && PadAxis(5) == 0);
+                if (Since() > 650) CHECK(others == 0 && PadAxis(0) == 32767);
                 return;
             }
-            AFTER(900);
+            FakeControls.rearCount = 0;
+            FakeControls.leftX = 0;
+            if (Since() < 800) return;
+            /* Lifted and put down again, the finger counts */
+            if (Since() < 1000) {
+                FakeControls.rearCount = 1;
+                FakeControls.rear[0] = (Finger) {0.62f, 0.3f, 10};
+                if (Since() > 950) CHECK(PadAxis(5) == 32767);
+                return;
+            }
+            AFTER(1300);
             printf("       Steam menu held for %d frames\n", part);
-            CHECK(part > 2 && PadButtons() == 0);
+            CHECK(part > 2 && PadButtons() == 0 && PadAxis(5) == 0);
             Next("L + R + Start opens the menu, and Escape is sent"); part = 0; Seen.down = Seen.up = 0; break;
         case 12:
             if (Since() < 200) { Tap(KEY_L | KEY_R | KEY_START); return; }

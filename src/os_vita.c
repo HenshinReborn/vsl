@@ -156,6 +156,8 @@ void OsHoldPsButton(int way) {
             SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN_2 | SCE_SHELL_UTIL_LOCK_TYPE_USB_CONNECTION,
             SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_QUICK_MENU,
             SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN,
+            /* What Moonlight for the Vita uses */
+            SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN | SCE_SHELL_UTIL_LOCK_TYPE_PS_BTN_2,
     };
     static int held;
     if (held != 0) {

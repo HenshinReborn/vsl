@@ -4,7 +4,7 @@
 home or away. For playing away from home, Tailscale is built in, so the Vita needs no phone or VPN next to
 it. At home, it isn't needed.
 
-> **Status:** version 0.11, an early version. Tested on one PS Vita, mostly while playing away from home.
+> **Status:** version 0.12, an early version. Tested on one PS Vita, mostly while playing away from home.
 
 ## What you need
 
@@ -15,7 +15,7 @@ it. At home, it isn't needed.
 ## Installing it
 
 Download `vsl.vpk` from the [releases](../../releases), copy it to the Vita and install it with VitaShell. The Vita
-shows version 0.11 as 0.92.
+shows version 0.12 as 0.93.
 
 ## Playing at home
 
